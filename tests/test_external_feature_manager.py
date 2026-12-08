@@ -2,6 +2,7 @@
 
 """Test that external feature managers (provided by plugins) are refreshed on each cycle."""
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 
@@ -140,6 +141,29 @@ class FakeAutoStartStopFeatureManagerFactory(FakeExternalFeatureManagerFactory):
     name = "auto_start_stop"
 
 
+async def test_late_factory_starts_manager_once(hass: HomeAssistant, fake_temp_sensor):
+    """Register a manager on a running thermostat without restarting its lifecycle."""
+    api = VersatileThermostatAPI.get_vtherm_api(hass)
+    await create_and_register_mock_climate(hass, "mock_climate", "MockClimateName")
+    thermostat = await create_thermostat(
+        hass, _over_climate_entry(), "climate.theoverclimatemockname"
+    )
+    assert thermostat.is_ready
+    factory = FakeExternalFeatureManagerFactory()
+    assert thermostat.get_feature_manager(factory.name) is None
+
+    api.register_feature_manager(factory)
+    await hass.async_block_till_done()
+    manager = thermostat.get_feature_manager(factory.name)
+    assert isinstance(manager, FakeExternalFeatureManager)
+    assert manager.post_init_calls == manager.start_listening_calls == 1
+
+    api.register_feature_manager(factory)
+    await hass.async_block_till_done()
+    assert thermostat.get_feature_manager(factory.name) is manager
+    assert manager.post_init_calls == manager.start_listening_calls == 1
+
+
 async def test_auto_start_stop_manager_prefers_external_stable_name(hass: HomeAssistant, skip_hass_states_is_state, skip_send_event):
     """The access point resolves the external manager by its factory name."""
     api = VersatileThermostatAPI.get_vtherm_api(hass)
@@ -157,6 +181,29 @@ async def test_auto_start_stop_manager_prefers_external_stable_name(hass: HomeAs
         assert entity.auto_start_stop_manager is external_manager
     finally:
         api.unregister_feature_manager("auto_start_stop")
+
+
+class FakeHeatingFailureFeatureManagerFactory(FakeExternalFeatureManagerFactory):
+    """Factory using the stable name of the heating failure detection."""
+
+    name = "heating_failure_detection"
+
+
+async def test_heating_failure_detection_prefers_the_plugin_over_the_core(hass: HomeAssistant, skip_hass_states_is_state, skip_send_event):
+    """The heating failure detection resolves to the plugin manager when one is registered, not to the core one."""
+    api = VersatileThermostatAPI.get_vtherm_api(hass)
+    api.register_feature_manager(FakeHeatingFailureFeatureManagerFactory())
+
+    try:
+        await _setup_only_entry(hass)
+        entity: ThermostatOverClimate = search_entity(hass, "climate.theoverclimatemockname", "climate")
+        assert entity
+
+        external_manager = entity.get_feature_manager("heating_failure_detection")
+        assert isinstance(external_manager, FakeExternalFeatureManager)
+        assert external_manager is not entity.heating_failure_detection_manager
+    finally:
+        api.unregister_feature_manager("heating_failure_detection")
 
 
 async def test_auto_start_stop_manager_falls_back_to_core_manager(hass: HomeAssistant, skip_hass_states_is_state, skip_send_event):
@@ -268,9 +315,9 @@ async def test_external_feature_manager_refreshed_each_cycle(hass: HomeAssistant
         assert isinstance(entity, ThermostatOverClimate)
 
         # 1. The external manager has been instantiated and registered
-        assert "fake_external_fm" in entity._external_manager_names
+        assert entity._external_managers.has_manager("fake_external_fm")
         assert len(entity._external_managers) == 1
-        fake_manager: FakeExternalFeatureManager = entity._external_managers[0]
+        fake_manager: FakeExternalFeatureManager = list(entity._external_managers)[0]
         assert fake_manager in entity._managers
         assert fake_manager.post_init_calls >= 1
 
@@ -317,7 +364,7 @@ async def test_reload_only_entry_keeps_feature_manager(hass: HomeAssistant, skip
 
         entity: ThermostatOverClimate = search_entity(hass, "climate.theoverclimatemockname", "climate")
         assert entity
-        assert "fake_external_fm" in entity._external_manager_names
+        assert entity._external_managers.has_manager("fake_external_fm")
     finally:
         api.unregister_feature_manager("fake_external_fm")
 
@@ -353,3 +400,102 @@ async def test_unload_last_entry_without_plugin_removes_api(hass: HomeAssistant,
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert DOMAIN not in hass.data
+
+
+class _BlockingPropHandler:
+    """External proportional handler whose data loading waits until it is released."""
+
+    def __init__(self, release: asyncio.Event):
+        self.release = release
+        self.removed = False
+        self.started = False
+
+    def init_algorithm(self):
+        """Nothing to build."""
+
+    def on_scheduler_ready(self, scheduler):
+        """The scheduler is not needed."""
+
+    async def async_added_to_hass(self):
+        """Load the data: waits for the release."""
+        await self.release.wait()
+
+    async def async_startup(self):
+        """Record that the handler was started."""
+        self.started = True
+
+    def remove(self):
+        """Record that the handler was removed."""
+        self.removed = True
+
+
+class _BlockingPropFactory:
+    """Factory registered after the thermostat was built."""
+
+    name = "late_external_prop"
+
+    def __init__(self, handler: _BlockingPropHandler):
+        self.handler = handler
+
+    def create(self, thermostat):
+        """Return the handler."""
+        return self.handler
+
+
+@pytest.mark.parametrize("expected_lingering_tasks", [True])
+@pytest.mark.parametrize("expected_lingering_timers", [True])
+async def test_removal_while_the_late_handler_loads_stops_the_startup(
+    hass: HomeAssistant, skip_hass_states_is_state, skip_send_event, fake_underlying_switch: MockSwitch
+):
+    """An entity removed while its late-registered handler loads must not start the handler or the managers."""
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="TheLatePropName",
+        unique_id="latePropUniqueId",
+        data={
+            CONF_NAME: "TheLatePropName",
+            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_SWITCH,
+            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
+            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
+            CONF_CYCLE_MIN: 5,
+            CONF_TEMP_MIN: 15,
+            CONF_TEMP_MAX: 30,
+            "eco_temp": 17,
+            "comfort_temp": 18,
+            "boost_temp": 19,
+            CONF_USE_WINDOW_FEATURE: False,
+            CONF_USE_MOTION_FEATURE: False,
+            CONF_USE_POWER_FEATURE: False,
+            CONF_USE_PRESENCE_FEATURE: False,
+            CONF_UNDERLYING_LIST: ["switch.mock_switch"],
+            CONF_PROP_FUNCTION: "late_external_prop",
+            CONF_MINIMAL_ACTIVATION_DELAY: 30,
+            CONF_MINIMAL_DEACTIVATION_DELAY: 0,
+            CONF_SAFETY_DELAY_MIN: 5,
+            CONF_SAFETY_MIN_ON_PERCENT: 0.3,
+            CONF_DEVICE_POWER: 200,
+        },
+    )
+    entity = await create_thermostat(hass, entry, "climate.thelatepropname")
+    assert entity._algo_handler is None
+
+    release = asyncio.Event()
+    handler = _BlockingPropHandler(release)
+    api = VersatileThermostatAPI.get_vtherm_api(hass)
+    api.register_prop_algorithm(_BlockingPropFactory(handler))
+    try:
+        startup = hass.async_create_task(entity.async_startup(api.find_central_configuration()))
+        await asyncio.sleep(0)
+        assert not startup.done()
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert handler.removed
+
+        release.set()
+        await startup
+
+        assert not handler.started
+        assert not entity._is_startup_done
+    finally:
+        api.unregister_prop_algorithm("late_external_prop")

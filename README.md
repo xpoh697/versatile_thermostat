@@ -4,44 +4,7 @@
 [![hacs][hacs_badge]][hacs]
 [![BuyMeCoffee][buymecoffeebadge]][buymecoffee]
 
-# Versatile Thermostat (Synchronized Multi-Zone Heating Edition)
-
-> 🌟 **Fork maintained by [@xpoh697](https://github.com/xpoh697/versatile_thermostat)** | Based on the original masterpiece by [@jmcollin78](https://github.com/jmcollin78/versatile_thermostat)  
-> Co-maintained by **@jmcollin78** & **@xpoh697**
-
----
-
-### 🎯 Why this fork? (Solving Boiler Short-Cycling & Multi-Zone Heating Chaos)
-
-This fork addresses a critical engineering challenge observed in multi-zone hydronic heating systems (underfloor heating slabs, gas/pellet condensing boilers, and heat pumps) controlled by individual virtual thermostats:
-
-#### 1. ⏱️ Wall-Clock Aligned Cycle Synchronization
-* **The Problem in Standard VTherm:** Each virtual thermostat schedules its TPI cycle relative to its own startup time or Home Assistant reboot time (`now + cycle_min`). In a home with 10–15 zones, thermal actuators open and close asynchronously at random moments throughout the hour. When only a single zone calls for heat (~0.8 kW load), it falls far below the boiler's minimum modulation threshold (~5–6 kW). The boiler rapidly overheats its primary heat exchanger, hits the setpoint cut-off within 90 seconds, and shuts down — short-cycling up to 8–10 times per hour. This causes excessive gas consumption, high pump wear, premature igniter degradation, and erratic slab heating.
-* **The Solution in this Fork:** All TPI thermostats are pinned to an absolute wall-clock grid (`seconds_since_midnight % cycle_sec == 0`). For a 120-minute cycle, all thermostats synchronously align to `00:00`, `02:00`, `04:00`, `06:00`, etc. At each boundary, all zones requiring heat open their valves simultaneously, providing sufficient aggregate flow and load (8–12 kW). The boiler ignites once, runs continuously in high-efficiency condensing mode, and shuts off cleanly when demand is satisfied.
-
-#### 2. 🔒 Anti-Drift Idle & Mid-Cycle Boundary Lock
-* **The Problem:** In the upstream code, when a zone entered an `idle` state (`on_time = 0`) or when a user manually adjusted setpoint temperature mid-cycle, VTherm immediately cancelled the running cycle and initiated a brand-new 120-minute cycle starting from that exact second. This immediately broke phase alignment across the home and caused immediate premature boiler ignitions.
-* **The Solution:** The scheduler maintains the wall-clock boundary regardless of idle state transitions or mid-cycle temperature adjustments. Mid-cycle changes queue new parameters for the upcoming wall-clock boundary without triggering relays mid-cycle, guaranteeing that all zones remain locked in phase indefinitely.
-
-#### 3. 📐 Harmonic Cycle Period Selector
-* To eliminate mathematical cycle drift between zones with different thermal inertia, cycle duration selection in the configuration UI is restricted to natural harmonic divisors of an hour and a day:  
-  **`5, 10, 15, 20, 30, 60, 120, 180, 240 minutes`**.
-* This ensures that fast-responding zones (e.g. 30-minute radiator circuits) and heavy-mass zones (e.g. 120-minute concrete slabs) naturally align at common temporal nodes without timing jitter.
-
----
-
-### Comparison: Upstream VTherm vs @xpoh697 Synchronized Edition
-
-| Feature / Behavior | Upstream VTherm | Synchronized Edition (@xpoh697) |
-| :--- | :--- | :--- |
-| **TPI Cycle Anchor** | Entity startup time (`now + cycle_min`) | Wall-clock astronomical boundary (`00:00`, `02:00`...) |
-| **Multi-Zone Firing** | Random asynchronous actuator firing | Synchronized batch firing at boundary start |
-| **Boiler Burner Duty** | Rapid short-cycling (up to 10 starts/hour at 0.8 kW) | Long, continuous, high-efficiency condensing burn |
-| **Mid-Cycle Setpoint Change** | Resets timer and starts heating immediately | Queues parameters for next boundary (no premature firing) |
-| **Mid-Cycle Idle Behavior** | Resets timer and breaks phase alignment | Locks phase boundary; prevents timing drift |
-| **Cycle Duration Input** | Free-form minutes (prone to non-harmonic drift) | Harmonic selector (5, 10, 15, 20, 30, 60, 120, 180, 240 min) |
-
----
+# Versatile Thermostat
 
 This README file is available in
 languages : [English](README.md) | [Français](README-fr.md) | [Deutsch](README-de.md) | [Čeština](README-cs.md) | [Polski](README-pl.md)
@@ -54,6 +17,47 @@ languages : [English](README.md) | [Français](README-fr.md) | [Deutsch](README-
 > This thermostat integration aims to greatly simplify your heating management automations. Since all typical heating events (nobody home?, activity detected in a room?, window open?, power load shedding?) are natively managed by the thermostat, you don't need to deal with complicated scripts and automations to manage your thermostats. 😉
 
 This custom component for Home Assistant is an upgrade and a complete rewrite of the "Awesome thermostat" component (see [Github](https://github.com/dadge/awesome_thermostat)) with added features.
+
+# Screenshots
+
+Versatile Thermostat UI Card (Available on [Github](https://github.com/jmcollin78/versatile-thermostat-ui-card)) :
+
+![Card1](https://github.com/jmcollin78/versatile-thermostat-ui-card/raw/master/assets/1.png) ![Card2](https://github.com/jmcollin78/versatile-thermostat-ui-card/raw/master/assets/7.png)
+
+# What's New?
+![New](images/new-icon.png)
+
+## Release 12.0
+
+- **Underlying tracking leaves the core**: the `Follow underlying temp change` switch of `over_climate` thermostats and the tracking logic it drove are removed. The feature is provided by the [vtherm_follow_device_changes](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes) plugin, which adds a switch to each `over_climate` thermostat with dedicated plugin settings or covered by the plugin's global settings. Global settings provide defaults; they do not have a master switch.
+- **Existing automations keep working**: the plugin takes over the entity identifier of the switch previously published by the core, so the automations and scripts that use it need no change.
+
+## Release 11.0
+
+- **Auto TPI rewritten** (see [Auto TPI](documentation/en/feature-autotpi.md)):
+  - Kint is learned over temperature-rise windows sized from the rise speed, towards a target speed set by the emitter's **heating time**. Noisy sensors or 0.1 °C steps no longer drive Kint downwards.
+  - Kext is learned once the room is stable near the setpoint, as a weighted average. The continuous Kext keeps a fixed smoothing and is used immediately by the regulation.
+  - The configuration keeps only the heating time and the continuous Kext. Heating capacity, bootstrap, learning type, advanced parameters, aggressiveness and cooling time are removed.
+  - Coefficients learned before may be wrong: a repair asks you to start a new learning session. The `auto_tpi_calibrate_capacity` action is removed.
+- **TPI thresholds**: the high and low thresholds act as a hysteresis on temperature only and no longer depend on the temperature slope.
+- **Features replaced by plugins**: four core features are replaced by plugins. The configuration forms say so and point to the plugins catalog; the existing configuration keeps working:
+  - auto-start/stop, by [vtherm_auto_start_stop](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_auto_start_stop),
+  - heating failure detection, by [vtherm_heating_failure_detection](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_heating_failure_detection),
+  - auto-fan, by [vtherm_auto_fan_extended](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_auto_fan_extended),
+  - following the underlying temperature changes (`Follow underlying temp change`), by [vtherm_follow_device_changes](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes).
+- **Replaced features removed in early 2027**: these core features will disappear in early 2027. It matters to prepare for it by switching to the plugins now.
+- **VTherm Dashboard arrives**: [VTherm Dashboard](https://www.versatile-thermostat.org/en/plugins/#bontiv/vtherm_dashboard) adds a Versatile Thermostat page to the Home Assistant sidebar. It brings the whole-home overview, a detailed view of every thermostat and **all their configuration in one place**, with a preview of the effect of the settings before saving. It also centralises the configuration of every ecosystem plugin. Its goal is to eventually replace the current configuration flow (ConfigFlow).
+
+## Release 10.6
+
+- **Enriched LLM/MCP diagnostic tools** (see [LLM/MCP integration](documentation/en/feature-llm-mcp.md)): the readings exposed to the assistant include the central configuration and, for each _VTherm_, its inheritance groups; diagnostics distinguish central settings, effective values, central mode and boiler. Additional tools cover the diagnosis of a thermostat and the Recorder history in read-only mode.
+
+The release history is available [here](documentation/en/releases.md)
+
+# 🍻 Thanks for the beers 🍻
+[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/jmcollin78)
+
+A big thank you to all my beer sponsors for their donations and encouragements. It means a lot to me and motivates me to keep going! If this integration has saved you money, buy me a beer in return; I would greatly appreciate it!
 
 # Native LLM/MCP integration
 
@@ -72,79 +76,6 @@ See the [LLM/MCP documentation](documentation/en/feature-llm-mcp.md) for setup, 
 For help diagnosing or explaining a situation, or searching the documentation, try the [VTherm Assistant](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_assistant).
 
 Read-only Recorder history for CSV exports and charts created by the LLM client.
-
-# Screenshots
-
-Versatile Thermostat UI Card (Available on [Github](https://github.com/jmcollin78/versatile-thermostat-ui-card)) :
-
-![Card1](https://github.com/jmcollin78/versatile-thermostat-ui-card/raw/master/assets/1.png) ![Card2](https://github.com/jmcollin78/versatile-thermostat-ui-card/raw/master/assets/7.png)
-
-# What's New?
-![New](images/new-icon.png)
-
-## Release 10.6.5 (Synchronized Multi-Zone Heating Edition)
-
-- **fix(scheduler)**: Implemented mid-cycle protection lock: manual temperature, setpoint, or preset changes mid-interval now queue cleanly for the upcoming boundary without prematurely firing relays or desynchronizing from the global clock.
-- **feat(scheduler)**: Pinned cycle start and `_tick` timing to the wall-clock astronomical grid (`seconds_since_midnight % cycle_sec`).
-- **feat(config)**: Added harmonic cycle duration selector (`5, 10, 15, 20, 30, 60, 120, 180, 240 min`) in config and options flows.
-- **chore(manifest)**: Added `@xpoh697` to `codeowners` alongside `@jmcollin78`, pointed documentation and issue tracker to fork repository.
-
-## Release 10.6.1
-
-Since version 10.5.1, this release introduces the following features:
-
-- **Plugin inhibition**: compatible plugins can temporarily withdraw a _VTherm_ from control. Commands to underlying devices are suspended during this period; when control resumes, the thermostat reapplies its current state.
-- **Automatic return after a manual override**: configure a duration to restore the preset that was active before a manual temperature change. If a timed preset was already running, it resumes until its scheduled end.
-- **Templates for central boiler commands**: a command value can be calculated using a Home Assistant template, evaluated each time the boiler is activated, deactivated, or kept alive. Templates are validated during configuration.
-
-## Release 10.5.0
-
-Heating failure detection can now be used as the external
-`vtherm_heating_failure_detection` plugin. The plugin provides central settings
-and per-VTherm overrides; its forms pre-fill the existing core settings to make
-migration easier.
-
-During the transition period, plugin settings take precedence, while values not
-defined by the plugin continue to use the legacy core configuration. Disable the
-legacy feature for a VTherm before enabling the plugin to avoid duplicate
-configuration.
-
-The heating-failure binary sensor is now provided by the plugin. When this can
-be done without a conflict, its existing `entity_id` is retained so dashboards
-and automations keep working. Reload the plugin entry after disabling the legacy
-sensor; if it remains active, Home Assistant may create a new `entity_id` that
-must be used by existing consumers.
-
-## Release 10.4.0
-VTherm can now expose `current_humidity` from an external humidity sensor for all thermostat types. The sensor can be selected in the Humidity menu or automatically detected on the room-temperature sensor device.
-
-`over_valve` thermostats now have the same valve control parameters as `over_climate` thermostats with direct valve control regulation: `opening_threshold_degree`, `min_opening_degrees`, `max_closing_degree`, and `max_opening_degrees`. More information: [valve control](documentation/en/over-valve.md).
-
-`over_valve` thermostats now also support Sleep mode. Sleep displays VTherm as off and sends a raw 100% opening request without requesting central boiler heating. Configured valve-control limits can cap the physical opening. More information: [Sleep mode](documentation/en/over-valve.md#sleep-mode). Using sleep mode requires a VTherm-compatible card, such as the [Versatile Thermostat UI Card](https://github.com/jmcollin78/versatile-thermostat-ui-card), or the `versatile_thermostat.set_hvac_mode_sleep` action; the default Home Assistant climate card is not supported.
-
-## Release 10.3.0
-Power units can now be configured. Configuration screens let you select a unit for power measurements (W by default). Calculated energy units match the configured power unit. Existing entries are migrated using the historical device power value: values above 100 are treated as W; other values as kW.
-
-⚠️ **Important change for statistics**
-You may see a repair notification such as: `The unit of “Central configuration Total power active for boiler” (sensor.total_power_active_for_boiler) was changed to “kW”`, or a similar log message. This is expected because the unit was previously not specified. Select the repair action `Update the unit of long-term statistics` to correct the statistics.
-
-## Release 10.2.0
-The **Auto Fan** feature is now available as an external plugin ([vtherm_auto_fan_extended](https://github.com/jmcollin78/vtherm_auto_fan_extended)). The original (_legacy_) auto-fan version is still available in _VTherm_, but it must be disabled in the thermostat configuration in order to use the plugin. The full documentation is available on the [plugin's GitHub repository](https://github.com/jmcollin78/vtherm_auto_fan_extended).
-
-## Release 10.1
-Auto-start/stop stop mode selection. A new `select` entity lets you choose the mode applied when the auto-start/stop feature detects a stop condition: `Off` (default), `Fan only` or `Dry`. The `Fan only` and `Dry` modes are only proposed when the underlying appliance supports them. More information [here](documentation/en/feature-auto-start-stop.md).
-
-Self-regulation is now disabled when an `over_climate` _VTherm_ is not in `Heat` or `Cool` mode: the original (non-regulated) setpoint is sent to the underlying device. More information [here](documentation/en/self-regulation.md).
-
-## Release 10.0
-Introduction of the plugin mechanism. This allows the use of external integrations as plugins for _VTherm_. The list of available plugins is available on the [Versatile Thermostat Web site](https://www.versatile-thermostat.org/en/plugins).
-
-
-
-# 🍻 Thanks for the beers 🍻
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://www.buymeacoffee.com/jmcollin78)
-
-A big thank you to all my beer sponsors for their donations and encouragements. It means a lot to me and motivates me to keep going! If this integration has saved you money, buy me a beer in return; I would greatly appreciate it!
 
 # Glossary
 
@@ -239,13 +170,13 @@ If you wish to contribute, please read the [contribution guidelines](CONTRIBUTIN
 [versatile_thermostat]: https://github.com/jmcollin78/versatile_thermostat
 [buymecoffee]: https://www.buymeacoffee.com/jmcollin78
 [buymecoffeebadge]: https://img.shields.io/badge/Buy%20me%20a%20beer-%245-orange?style=for-the-badge&logo=buy-me-a-beer
-[commits-shield]: https://img.shields.io/github/commit-activity/y/xpoh697/versatile_thermostat.svg?style=for-the-badge
-[commits]: https://github.com/xpoh697/versatile_thermostat/commits/main
+[commits-shield]: https://img.shields.io/github/commit-activity/y/jmcollin78/versatile_thermostat.svg?style=for-the-badge
+[commits]: https://github.com/jmcollin78/versatile_thermostat/commits/master
 [hacs]: https://github.com/custom-components/hacs
 [hacs_badge]: https://img.shields.io/badge/HACS-Custom-41BDF5.svg?style=for-the-badge
 [forum-shield]: https://img.shields.io/badge/community-forum-brightgreen.svg?style=for-the-badge
 [forum]: https://community.home-assistant.io/
-[license-shield]: https://img.shields.io/github/license/xpoh697/versatile_thermostat.svg?style=for-the-badge
+[license-shield]: https://img.shields.io/github/license/jmcollin78/versatile_thermostat.svg?style=for-the-badge
 [maintenance-shield]: https://img.shields.io/badge/maintainer-Joakim%20Sørensen%20%40ludeeus-blue.svg?style=for-the-badge
-[releases-shield]: https://img.shields.io/github/release/xpoh697/versatile_thermostat.svg?style=for-the-badge
-[releases]: https://github.com/xpoh697/versatile_thermostat/releases
+[releases-shield]: https://img.shields.io/github/release/jmcollin78/versatile_thermostat.svg?style=for-the-badge
+[releases]: https://github.com/jmcollin78/versatile_thermostat/releases

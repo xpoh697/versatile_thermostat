@@ -2,7 +2,7 @@
 
 """ Test the Multiple switch management """
 import asyncio
-from unittest.mock import patch, call, ANY, PropertyMock
+from unittest.mock import patch, call, PropertyMock
 from datetime import datetime, timedelta
 import logging
 
@@ -78,13 +78,11 @@ async def test_one_switch_cycle(hass: HomeAssistant, skip_send_event, fake_temp_
     assert entity.cycle_scheduler is not None
 
     # Set temperature to a low level - CycleScheduler will orchestrate the cycle
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=False,
-    ) as mock_device_active, patch(
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off, patch(
         "custom_components.versatile_thermostat.cycle_scheduler.async_call_later",
         return_value=None,
     ) as mock_call_later:
@@ -103,13 +101,11 @@ async def test_one_switch_cycle(hass: HomeAssistant, skip_send_event, fake_temp_
 
     # Set a temperature at middle level - cycle already running, no force
     event_timestamp = now - timedelta(minutes=4)
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=True, # simulate heater was turned ON by the 100% cycle
-    ) as mock_device_active:
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off:
         await send_temperature_change_event(entity, 18.1, event_timestamp)
 
         # No special event
@@ -126,13 +122,11 @@ async def test_one_switch_cycle(hass: HomeAssistant, skip_send_event, fake_temp_
         assert mock_heater_off.call_count == 0
 
     # Simulate the master cycle ending: it should restart using the new parameters
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=True, # Heater still ON
-    ) as mock_device_active, patch(
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off, patch(
         "custom_components.versatile_thermostat.cycle_scheduler.async_call_later",
         return_value=None,
     ) as mock_call_later:
@@ -251,13 +245,11 @@ async def test_multiple_switchs(
         )
 
     # Set temperature to a low level - CycleScheduler handles all 4 underlyings
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=False,
-    ) as mock_device_active, patch(
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off, patch(
         "custom_components.versatile_thermostat.cycle_scheduler.async_call_later",
         return_value=None,
     ) as mock_call_later:
@@ -280,13 +272,11 @@ async def test_multiple_switchs(
     # Set a temperature at middle level - cycle already running, no force
     # Previous command at 15 degree puts power at ~100%, cycle running
     event_timestamp = now - timedelta(minutes=4)
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=True, # simulate heaters are all ON from the 100% cycle
-    ) as mock_device_active:
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off:
         await send_temperature_change_event(entity, 18.5, event_timestamp)
 
         # No special event
@@ -300,13 +290,11 @@ async def test_multiple_switchs(
         assert mock_heater_off.call_count == 0
 
     # Simulate the master cycle ending: it should restart using the new parameters
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_on"
-    ) as mock_heater_on, patch("custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.turn_off") as mock_heater_off, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingSwitch.is_device_active",
-        new_callable=PropertyMock,
-        return_value=True, # Heaters still ON
-    ) as mock_device_active, patch(
+    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.send_event") as mock_send_event, patch.object(
+        UnderlyingSwitch, "turn_on", autospec=True, side_effect=UnderlyingSwitch.turn_on
+    ) as mock_heater_on, patch.object(
+        UnderlyingSwitch, "turn_off", autospec=True, side_effect=UnderlyingSwitch.turn_off
+    ) as mock_heater_off, patch(
         "custom_components.versatile_thermostat.cycle_scheduler.async_call_later",
         return_value=None,
     ) as mock_call_later:
@@ -426,260 +414,6 @@ async def test_multiple_climates(
             ]
         )
         assert entity.is_device_active is False  # pylint: disable=protected-access
-
-    entity.remove_thermostat()
-
-async def test_multiple_climates_underlying_changes(
-    hass: HomeAssistant,
-    skip_hass_states_is_state,
-    skip_send_event,
-):  # pylint: disable=unused-argument
-    """Test that when multiple climate are configured the activation of one underlying
-    climate activate the others"""
-
-    tz = get_tz(hass)  # pylint: disable=invalid-name
-    now: datetime = datetime.now(tz=tz)
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        title="TheOver4ClimateMockName",
-        unique_id="uniqueId",
-        data={
-            CONF_NAME: "TheOver4ClimateMockName",
-            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_CLIMATE,
-            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
-            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
-            CONF_CYCLE_MIN: 8,
-            CONF_TEMP_MIN: 15,
-            CONF_TEMP_MAX: 30,
-            "eco_temp": 17,
-            "comfort_temp": 18,
-            "boost_temp": 19,
-            CONF_USE_WINDOW_FEATURE: False,
-            CONF_USE_MOTION_FEATURE: False,
-            CONF_USE_POWER_FEATURE: False,
-            CONF_USE_PRESENCE_FEATURE: False,
-            CONF_UNDERLYING_LIST: ["climate.mock_climate1", "climate.mock_climate2", "climate.mock_climate3", "climate.mock_climate4"],
-            CONF_MINIMAL_ACTIVATION_DELAY: 30,
-            CONF_MINIMAL_DEACTIVATION_DELAY: 0,
-            CONF_SAFETY_DELAY_MIN: 5,
-            CONF_SAFETY_MIN_ON_PERCENT: 0.3,
-        },
-    )
-
-    entity: BaseThermostat = await create_thermostat(
-        hass, entry, "climate.theover4climatemockname"
-    )
-    assert entity
-    assert entity.is_over_climate is True
-    assert entity.nb_underlying_entities == 4
-
-    # register the switch after thermostat creation
-    for climate_id in ["mock_climate1", "mock_climate2", "mock_climate3", "mock_climate4"]:
-        climate = MockClimate(hass, climate_id, climate_id + "_name")
-        await register_mock_entity(hass, climate, CLIMATE_DOMAIN)
-
-    await wait_for_local_condition(lambda: entity.is_ready is True)
-    entity.set_follow_underlying_temp_change(True)
-
-    # start heating, in boost mode. We block the control_heating to avoid running a cycle
-    with patch(
-        "custom_components.versatile_thermostat.base_thermostat.BaseThermostat.async_control_heating"
-    ), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"
-    ) as mock_underlying_set_hvac_mode:
-        await entity.async_set_hvac_mode(VThermHvacMode_HEAT)
-        await entity.async_set_preset_mode(VThermPreset.BOOST)
-
-        assert entity.vtherm_hvac_mode is VThermHvacMode_HEAT
-        assert entity.preset_mode == VThermPreset.BOOST
-        assert entity.target_temperature == 19
-        assert entity.window_state is STATE_UNAVAILABLE
-
-        event_timestamp = now - timedelta(minutes=4)
-        await send_temperature_change_event(entity, 15, event_timestamp)
-
-        # Should be call for all Climates
-        assert mock_underlying_set_hvac_mode.call_count == 4
-        mock_underlying_set_hvac_mode.assert_has_calls(
-            [
-                call.set_hvac_mode(VThermHvacMode_HEAT, command_cause=None),
-            ]
-        )
-        assert entity.is_device_active is False  # pylint: disable=protected-access
-
-    # Stop heating on one underlying climate
-    # All underlying supposed to be aligned with the hvac_mode now
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.async_control_heating"), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"
-    ) as mock_underlying_set_hvac_mode, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.hvac_mode",
-        VThermHvacMode_HEAT,
-    ):
-        # Wait 11 sec so that the event will not be discarded
-        event_timestamp = now + timedelta(seconds=11)
-        await send_climate_change_event(
-            entity,
-            VThermHvacMode_OFF,
-            VThermHvacMode_HEAT,
-            HVACAction.OFF,
-            HVACAction.HEATING,
-            event_timestamp,
-            underlying_entity_id="climate.mock_climate3",
-        )
-
-        # Should be call for all Climates
-        assert mock_underlying_set_hvac_mode.call_count >= 4
-        mock_underlying_set_hvac_mode.assert_has_calls(
-            [
-                call.set_hvac_mode(VThermHvacMode_OFF, command_cause=COMMAND_CAUSE_UNDERLYING_TRACKING),
-            ]
-        )
-        assert entity.hvac_mode == VThermHvacMode_OFF
-        assert entity.is_device_active is False  # pylint: disable=protected-access
-
-    # Start heating on one underlying climate
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.async_control_heating"), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"
-    ) as mock_underlying_set_hvac_mode, patch(
-        # notice that there is no need of return_value=HVACAction.IDLE because this is not
-        # a function but a property
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.hvac_action",
-        HVACAction.IDLE,
-    ), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.hvac_mode",
-        VThermHvacMode_OFF,
-    ):
-        # Wait 11 sec so that the event will not be discarded
-        event_timestamp = now + timedelta(seconds=11)
-        await send_climate_change_event(
-            entity,
-            VThermHvacMode_HEAT,
-            VThermHvacMode_OFF,
-            HVACAction.IDLE,
-            HVACAction.OFF,
-            event_timestamp,
-            underlying_entity_id="climate.mock_climate3",
-        )
-
-        # Should be call for all Climates
-        assert mock_underlying_set_hvac_mode.call_count >= 4
-        mock_underlying_set_hvac_mode.assert_has_calls(
-            [
-                call.set_hvac_mode(VThermHvacMode_HEAT, command_cause=COMMAND_CAUSE_UNDERLYING_TRACKING),
-            ]
-        )
-        assert entity.hvac_mode == VThermHvacMode_HEAT
-        assert entity.hvac_action == HVACAction.IDLE
-        assert entity.is_device_active is False  # pylint: disable=protected-access
-
-    entity.remove_thermostat()
-
-async def test_multiple_climates_underlying_changes_not_aligned(
-    hass: HomeAssistant,
-    skip_hass_states_is_state,
-    skip_send_event,
-):  # pylint: disable=unused-argument
-    """Test that when multiple climate are configured the activation of one underlying
-    climate don't activate the others if their havc_mode are not aligned"""
-
-    tz = get_tz(hass)  # pylint: disable=invalid-name
-    now: datetime = datetime.now(tz=tz)
-
-    # register the switch after thermostat creation
-    for climate_id in ["mock_climate1", "mock_climate2", "mock_climate3", "mock_climate4"]:
-        climate = MockClimate(hass, climate_id, climate_id + "_name")
-        await register_mock_entity(hass, climate, CLIMATE_DOMAIN)
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        title="TheOver4ClimateMockName",
-        unique_id="uniqueId",
-        data={
-            CONF_NAME: "TheOver4ClimateMockName",
-            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_CLIMATE,
-            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
-            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
-            CONF_CYCLE_MIN: 8,
-            CONF_TEMP_MIN: 15,
-            CONF_TEMP_MAX: 30,
-            "eco_temp": 17,
-            "comfort_temp": 18,
-            "boost_temp": 19,
-            CONF_USE_WINDOW_FEATURE: False,
-            CONF_USE_MOTION_FEATURE: False,
-            CONF_USE_POWER_FEATURE: False,
-            CONF_USE_PRESENCE_FEATURE: False,
-            CONF_UNDERLYING_LIST: ["climate.mock_climate1", "climate.mock_climate2", "climate.mock_climate3", "climate.mock_climate4"],
-            CONF_MINIMAL_ACTIVATION_DELAY: 30,
-            CONF_MINIMAL_DEACTIVATION_DELAY: 0,
-            CONF_SAFETY_DELAY_MIN: 5,
-            CONF_SAFETY_MIN_ON_PERCENT: 0.3,
-        },
-    )
-
-    entity: BaseThermostat = await create_thermostat(
-        hass, entry, "climate.theover4climatemockname"
-    )
-    assert entity
-    assert entity.is_over_climate is True
-    assert entity.nb_underlying_entities == 4
-
-    entity._set_now(now)  # pylint: disable=protected-access
-
-    await wait_for_local_condition(lambda: entity.is_ready is True)
-    entity.set_follow_underlying_temp_change(True)
-
-    # start heating, in boost mode. We block the control_heating to avoid running a cycle
-    with patch(
-        "custom_components.versatile_thermostat.base_thermostat.BaseThermostat.async_control_heating"
-    ), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"
-    ) as mock_underlying_set_hvac_mode:
-        await entity.async_set_hvac_mode(VThermHvacMode_HEAT)
-        await entity.async_set_preset_mode(VThermPreset.BOOST)
-
-        assert entity.vtherm_hvac_mode is VThermHvacMode_HEAT
-        assert entity.preset_mode == VThermPreset.BOOST
-        assert entity.target_temperature == 19
-        assert entity.window_state is STATE_UNAVAILABLE
-
-        event_timestamp = now - timedelta(minutes=4)
-        await send_temperature_change_event(entity, 15, event_timestamp)
-
-        # Should be call for all Climates
-        assert mock_underlying_set_hvac_mode.call_count == 4
-        mock_underlying_set_hvac_mode.assert_has_calls(
-            [
-                call.set_hvac_mode(VThermHvacMode_HEAT, command_cause=None),
-            ]
-        )
-
-    # Stop heating on one underlying climate
-    # All underlying supposed to be aligned with the hvac_mode now
-    with patch("custom_components.versatile_thermostat.base_thermostat.BaseThermostat.async_control_heating"), patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"
-    ) as mock_underlying_set_hvac_mode, patch(
-        "custom_components.versatile_thermostat.underlyings.UnderlyingClimate.hvac_mode",
-        VThermHvacMode_COOL,
-    ):
-        # Wait 11 sec so that the event will not be discarded
-        now = now + timedelta(seconds=11)
-        entity._set_now(now)  # pylint: disable=protected-access
-        await send_climate_change_event(
-            entity,
-            VThermHvacMode_OFF,
-            VThermHvacMode_HEAT,
-            HVACAction.OFF,
-            HVACAction.HEATING,
-            now,
-            underlying_entity_id="climate.mock_climate3",
-        )
-
-        # Should not call hvac_mode
-        assert mock_underlying_set_hvac_mode.call_count == 0  # off is not propagated because the hvac_mode are not aligned
-        # No change
-        assert entity.hvac_mode == VThermHvacMode_HEAT
 
     entity.remove_thermostat()
 

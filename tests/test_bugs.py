@@ -17,10 +17,6 @@ from homeassistant.components.climate import (
     SERVICE_SET_PRESET_MODE,
     SERVICE_SET_TEMPERATURE,
 )
-from custom_components.versatile_thermostat.switch import (
-    FollowUnderlyingTemperatureChange,
-)
-
 from custom_components.versatile_thermostat.config_flow import (
     VersatileThermostatBaseConfigFlow,
 )
@@ -32,8 +28,10 @@ from custom_components.versatile_thermostat.thermostat_switch import (
 )
 
 from custom_components.versatile_thermostat.cycle_scheduler import CycleScheduler
+from custom_components.versatile_thermostat.external_manager import ExternalManager
 
 from .commons import *
+from .test_cycle_scheduler import make_underlying
 
 
 logging.getLogger().setLevel(logging.DEBUG)
@@ -427,6 +425,9 @@ async def test_bug_407(
         now = now + timedelta(seconds=30)
         VersatileThermostatAPI.get_vtherm_api()._set_now(now)
 
+        # The heater is stopped by VTherm (as in the OFF part of a cycle): its last command is OFF too
+        await entity.underlying_entities[0].turn_off()
+
         # change preset to Comfort
         await entity.async_set_preset_mode(VThermPreset.COMFORT)
         # waits the eventual heater starts
@@ -648,119 +649,6 @@ async def test_bug_465(hass: HomeAssistant, skip_hass_states_is_state):
     assert vtherm.hvac_mode == VThermHvacMode_OFF
 
 
-@pytest.mark.skip(reason="Disabled because it fails but works step by step")
-async def test_bug_1220(hass: HomeAssistant, skip_hass_states_is_state):
-    """Test VThermHvac_mode when underlying is unavailable"""
-
-    # vtherm_api: VersatileThermostatAPI = VersatileThermostatAPI.get_vtherm_api(hass)
-
-    # The temperatures to set
-    temps = {
-        "frost": 7.0,
-        "eco": 17.0,
-        "comfort": 19.0,
-        "boost": 21.0,
-        "eco_ac": 27.0,
-        "comfort_ac": 25.0,
-        "boost_ac": 23.0,
-        "frost_away": 7.1,
-        "eco_away": 17.1,
-        "comfort_away": 19.1,
-        "boost_away": 21.1,
-        "eco_ac_away": 27.1,
-        "comfort_ac_away": 25.1,
-        "boost_ac_away": 23.1,
-    }
-
-    # 0. initialisation
-    fake_underlying_climate = await create_and_register_mock_climate(
-        hass,
-        "mock_climate",
-        "MockClimateName",
-        {},
-        hvac_mode=VThermHvacMode_COOL,
-        hvac_modes=[VThermHvacMode_OFF, VThermHvacMode_COOL, VThermHvacMode_HEAT, VThermHvacMode_FAN_ONLY],
-    )
-
-    config_entry = MockConfigEntry(
-        domain=DOMAIN,
-        title="TheOverClimateMockName",
-        unique_id="overClimateUniqueId",
-        data={
-            CONF_NAME: "overClimate",
-            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
-            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_CLIMATE,
-            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
-            CONF_CYCLE_MIN: 5,
-            CONF_TEMP_MIN: 15,
-            CONF_TEMP_MAX: 30,
-            CONF_USE_WINDOW_FEATURE: True,
-            CONF_WINDOW_SENSOR: "binary_sensor.window_sensor",
-            CONF_WINDOW_ACTION: CONF_WINDOW_TURN_OFF,
-            CONF_WINDOW_DELAY: 1,
-            CONF_USE_MOTION_FEATURE: False,
-            CONF_USE_POWER_FEATURE: False,
-            CONF_USE_PRESENCE_FEATURE: True,
-            CONF_PRESENCE_SENSOR: "binary_sensor.presence_sensor",
-            CONF_UNDERLYING_LIST: ["climate.mock_climate"],
-            CONF_MINIMAL_ACTIVATION_DELAY: 30,
-            CONF_MINIMAL_DEACTIVATION_DELAY: 0,
-            CONF_SAFETY_DELAY_MIN: 5,
-            CONF_SAFETY_MIN_ON_PERCENT: 0.3,
-            CONF_AUTO_FAN_MODE: CONF_AUTO_FAN_TURBO,
-        },
-    )
-
-    tz = get_tz(hass)  # pylint: disable=invalid-name
-    now: datetime = datetime.now(tz=tz)
-
-    vtherm: ThermostatOverClimate = await create_thermostat(hass, config_entry, "climate.overclimate")
-    assert vtherm is not None
-    vtherm._set_now(now)
-
-    # 1. turns follow on and change state to UNAVAILABLE
-    assert vtherm.hvac_mode == VThermHvacMode_OFF
-
-    follow_entity: FollowUnderlyingTemperatureChange = search_entity(
-        hass,
-        "switch.overclimate_follow_underlying_temp_change",
-        SWITCH_DOMAIN,
-    )
-
-    assert follow_entity is not None
-    assert follow_entity.state is STATE_OFF
-
-    follow_entity.turn_on()
-
-    assert vtherm.follow_underlying_temp_change is True
-    assert follow_entity.state is STATE_ON
-
-    now += timedelta(minutes=10)
-    vtherm._set_now(now)
-    await fake_underlying_climate.async_set_hvac_mode(STATE_UNAVAILABLE)
-
-    await wait_for_local_condition(lambda: vtherm._underlyings[0].state_manager.get_state("climate.mock_climate").state == STATE_UNAVAILABLE, timeout=1)
-
-    # no changes cause underlying state is not known
-    assert vtherm.hvac_mode == HVACMode.OFF
-    assert vtherm.vtherm_hvac_mode == VThermHvacMode_OFF
-
-    # 2 underlying comes back to life
-    now += timedelta(minutes=10)
-    vtherm._set_now(now)
-    await fake_underlying_climate.async_set_hvac_mode(HVACMode.HEAT)
-    await asyncio.sleep(0.1)
-    # await hass.async_block_till_done()
-
-    await wait_for_local_condition(lambda: vtherm._underlyings[0].state_manager.get_state("climate.mock_climate").state == HVACMode.HEAT, timeout=10)
-
-    # Hvac_mode should HEAT now
-    await wait_for_local_condition(lambda: vtherm.hvac_mode == HVACMode.HEAT, timeout=10)
-    assert vtherm.vtherm_hvac_mode == VThermHvacMode_HEAT
-
-    vtherm.remove_thermostat()
-
-
 async def test_bug_1379(
     hass: HomeAssistant,
     skip_hass_states_is_state,
@@ -832,19 +720,11 @@ async def test_bug_1777(mock_call_later, hass):
 
     fake_thermostat = MagicMock()
     fake_thermostat.incremente_energy = MagicMock()
+    fake_thermostat.external_manager = ExternalManager(fake_thermostat)
     fake_thermostat.minimal_activation_delay = 0
     fake_thermostat.minimal_deactivation_delay = 0
 
-    under = MagicMock()
-    async def turn_on_side_effect():
-        under.is_device_active = True
-
-    async def turn_off_side_effect():
-        under.is_device_active = False
-
-    under.turn_on = AsyncMock(side_effect=turn_on_side_effect)
-    under.turn_off = AsyncMock(side_effect=turn_off_side_effect)
-    under.is_device_active = False
+    under = make_underlying()
     under._should_be_on = False
     under._on_time_sec = 0
     under._off_time_sec = 0
@@ -950,20 +830,11 @@ async def test_bug_1921_keep_active_cycle_when_next_repeat_becomes_zero(mock_cal
 
     fake_thermostat = MagicMock()
     fake_thermostat.incremente_energy = MagicMock()
+    fake_thermostat.external_manager = ExternalManager(fake_thermostat)
     fake_thermostat.minimal_activation_delay = 480
     fake_thermostat.minimal_deactivation_delay = 480
 
-    under = MagicMock()
-
-    async def turn_on_side_effect():
-        under.is_device_active = True
-
-    async def turn_off_side_effect():
-        under.is_device_active = False
-
-    under.turn_on = AsyncMock(side_effect=turn_on_side_effect)
-    under.turn_off = AsyncMock(side_effect=turn_off_side_effect)
-    under.is_device_active = False
+    under = make_underlying()
     under._should_be_on = False
     under._on_time_sec = 0
     under._off_time_sec = 0

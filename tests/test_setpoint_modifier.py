@@ -227,7 +227,7 @@ async def test_several_modifiers_are_applied_in_order(hass: HomeAssistant, skip_
     first = factory.managers[0]
     second = FakeSetpointModifier(entity, delta=-0.5)
     third = FakeSetpointModifier(entity, fail=True)
-    entity._external_managers.extend([second, third])
+    entity._external_managers._managers.extend([second, third])
 
     assert entity._adjust_regulated_temperature(21, 0.5, None) == 19.5
     assert [call[0] for call in first.calls] == [21]
@@ -307,7 +307,7 @@ async def test_modifier_not_called_before_mode_for_underlying_tracking(hass: Hom
     with patch.object(UnderlyingClimate, "set_temperature") as mock_set_temperature:
         # The mode change comes from the device
         entity.requested_state.set_hvac_mode(VThermHvacMode_HEAT)
-        await entity._before_underlying_hvac_mode_change(COMMAND_CAUSE_UNDERLYING_TRACKING)
+        await entity._before_underlying_hvac_mode_change("underlying_tracking")
 
     mock_set_temperature.assert_not_called()
 

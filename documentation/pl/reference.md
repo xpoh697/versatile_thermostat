@@ -86,7 +86,7 @@
 | ``central_boiler_deactivation_service``   | Usługa deaktywacji kotła                                          | -                               | -                           | -                          | X                         |
 | ``central_boiler_activation_delay_sec``   | Opóźnienie załączenia (w sekundach)                               | -                               | -                           | -                          | X                         |
 | ``used_by_controls_central_boiler``       | Wskaźnik sterowania kotła termostatem                             | X                               | X                           | X                          | -                         |
-| ``use_auto_start_stop_feature``           | Wskażnik załączenia funkcji autoSTART/autoSTOP                    | -                               | X                           | -                          | -                         |
+| ``use_auto_start_stop_feature``           | Przestarzałe, użyj wtyczki `vtherm_auto_start_stop`. Wskazuje, czy w rdzeniu włączona jest funkcja autoSTART/autoSTOP | -                               | X                           | -                          | -                         |
 | ``auto_start_stop_level``                 | Poziom detekcji autoSTART/autoSTOP                                | -                               | X                           | -                          | -                         |
 # Konfiguracja w trybie eksperckim
 
@@ -240,20 +240,19 @@ W termostacie dostępne są sensory wizualizujące alerty i stan wewnętrzny sam
 Są to kolejno:
 1. główna encja `climate` do sterowania termostatem,
 2. encja umożliwiająca funkcję autoSTART/autoSTOP,
-3. encja umożliwiająca termostatowi śledzenie zmian w urządzeniu głównym,
-4. energia zużyta przez termostat (wartość stale rosnąca),
-5. czas ostatniego odczytu temperatury zewnętrznej,
-6. czas ostatniego odczytu temperatury wewnętrznej,
-7. średnia moc urządzenia w cyklu (tylko dla TPI),
-8. czas trwania stanu wyłączenia podczas cyklu (tylko TPI),
-9. czas trwania stanu załączenia podczas cyklu (tylko TPI),
-10. stan redukcji obciążenia,
-11. procent mocy w trakcie cyklu (tylko TPI),
-12. stan obecności (jeśli skonfigurowano zarządzanie obecnością),
-13. stan bezpieczeństwa,
-14. stan okna (jeśli skonfigurowano zarządzanie oknem),
-15. stan ruchu (jeśli skonfigurowano zarządzanie ruchem),
-16. procent otwarcia zaworu (dla typu `termostat na zaworze`),
+3. energia zużyta przez termostat (wartość stale rosnąca),
+4. czas ostatniego odczytu temperatury zewnętrznej,
+5. czas ostatniego odczytu temperatury wewnętrznej,
+6. średnia moc urządzenia w cyklu (tylko dla TPI),
+7. czas trwania stanu wyłączenia podczas cyklu (tylko TPI),
+8. czas trwania stanu załączenia podczas cyklu (tylko TPI),
+9. stan redukcji obciążenia,
+10. procent mocy w trakcie cyklu (tylko TPI),
+11. stan obecności (jeśli skonfigurowano zarządzanie obecnością),
+12. stan bezpieczeństwa,
+13. stan okna (jeśli skonfigurowano zarządzanie oknem),
+14. stan ruchu (jeśli skonfigurowano zarządzanie ruchem),
+15. procent otwarcia zaworu (dla typu `termostat na zaworze`),
 
 Dostępność tych encji zależy od tego, czy odpowiednia funkcja została załączona.
 
