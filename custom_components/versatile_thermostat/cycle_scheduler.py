@@ -160,6 +160,8 @@ class CycleScheduler:
         self._is_starting: bool = False
         # Detect valve mode from underlying types
         self._is_valve_mode: bool = self._detect_valve_mode()
+        # DHW pause tracking (when central boiler switches to hot water)
+        self._dhw_pause_start: float | None = None
 
     @property
     def is_cycle_running(self) -> bool:
@@ -284,6 +286,58 @@ class CycleScheduler:
             and off_time_sec_a == off_time_sec_b
             and abs(on_percent_a - on_percent_b) <= 1e-9
         )
+
+    def _is_dhw_active(self) -> bool:
+        """Return True when the central boiler is currently heating DHW."""
+        try:
+            from .vtherm_central_api import VersatileThermostatAPI  # pylint: disable=import-outside-toplevel
+            api = VersatileThermostatAPI.get_vtherm_api(self._hass)
+            if api and api.central_boiler_manager:
+                return api.central_boiler_manager.is_dhw_active
+        except Exception:
+            pass
+        return False
+
+    def _flush_dhw_pause(self, now: float, still_active: bool) -> None:
+        """Shift active heating windows forward by elapsed DHW duration within the current cycle."""
+        if self._dhw_pause_start is None:
+            if still_active:
+                self._dhw_pause_start = now
+            return
+
+        pause_start_t = self._dhw_pause_start - self._cycle_start_time
+        for state in self._states:
+            # Only shift normal non-wrapped ON windows that DHW actually overlapped
+            if (
+                0 < state.on_time < self._cycle_duration_sec
+                and state.off_t > state.on_t
+                and pause_start_t < state.off_t
+                and state.off_t < self._cycle_duration_sec
+            ):
+                effective_start = max(self._dhw_pause_start, self._cycle_start_time + state.on_t)
+                delta = max(0.0, now - effective_start)
+                if delta > 0:
+                    new_off_t = min(state.off_t + delta, self._cycle_duration_sec)
+                    if new_off_t > state.off_t:
+                        _LOGGER.info(
+                            "%s - DHW active: shifting heating window end %.1fs -> %.1fs (+%.1fs)",
+                            self._thermostat,
+                            state.off_t,
+                            new_off_t,
+                            new_off_t - state.off_t,
+                        )
+                        state.off_t = new_off_t
+
+        self._dhw_pause_start = now if still_active else None
+
+    async def on_dhw_state_changed(self, is_active: bool) -> None:
+        """React immediately when DHW turns ON or OFF during an active switch cycle."""
+        if not self.is_cycle_running or not self._states or self._is_valve_mode:
+            return
+        if self._tick_unsub:
+            self._tick_unsub()
+            self._tick_unsub = None
+        await self._tick()
 
     def _get_time_to_next_boundary(self) -> float:
         """Calculate seconds remaining until the next wall-clock cycle boundary."""
@@ -686,12 +740,14 @@ class CycleScheduler:
         rem = self._get_time_to_next_boundary()
         elapsed = (self._cycle_duration_sec - rem) % self._cycle_duration_sec
         self._cycle_start_time = time.time() - elapsed
+        self._dhw_pause_start = time.time() if self._is_dhw_active() else None
 
         n = len(self._underlyings)
         on_time = self._cycle_duration_sec * on_percent
         offsets = compute_circular_offsets(self._cycle_duration_sec, n)
 
         self._states = []
+        self._dhw_pause_start = None
         for i, under in enumerate(self._underlyings):
             state = UnderlyingCycleState(under, offsets[i])
             state.on_t = offsets[i]
@@ -719,6 +775,8 @@ class CycleScheduler:
         """
         from homeassistant.util import dt as dt_util
         now = time.time()
+        dhw_active = self._is_dhw_active()
+        self._flush_dhw_pause(now, dhw_active)
         current_t = now - self._cycle_start_time
 
         if not _is_initial and current_t >= self._cycle_duration_sec:
@@ -818,8 +876,11 @@ class CycleScheduler:
                         if 0 < resched_time < next_global_tick:
                             next_global_tick = resched_time
 
-        # Ensure we do not schedule too fast (< 0.1s)
-        next_global_tick = max(0.1, next_global_tick)
+        # Ensure we do not schedule too fast (< 0.1s), and avoid rapid polling while DHW is active
+        if dhw_active and next_global_tick < 30.0:
+            next_global_tick = min(30.0, max(0.1, self._cycle_duration_sec - current_t))
+        else:
+            next_global_tick = max(0.1, next_global_tick)
 
         # Schedule next tick
         self._tick_unsub = async_call_later(self._hass, next_global_tick, self._tick)
@@ -903,6 +964,7 @@ class CycleScheduler:
             await self._fire_cycle_end_callbacks(realized_e_eff, elapsed_ratio)
 
         self._states = []
+        self._dhw_pause_start = None
         self._valve_cycle_trace = []
         self._set_pending_cycle(None, 0, 0, 0.0)
         self._set_active_cycle(None, 0, 0, 0.0)

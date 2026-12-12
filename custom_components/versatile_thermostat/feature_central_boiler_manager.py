@@ -3,7 +3,8 @@
 from datetime import timedelta
 from typing import Any
 
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import (
     HomeAssistant,
     HomeAssistantError,
@@ -66,6 +67,9 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         # the demand sensors only see a part of the VTherms and a low value is not a real one
         self._vtherms_starting: bool = False
 
+        # Optional DHW active sensor for shifting heating windows
+        self._dhw_sensor_entity_id: str | None = None
+
     @overrides
     def post_init(self, entry_infos: dict):
         """Reinit of the manager. Called at each reload: _is_on survives it, as the boiler device did not change"""
@@ -81,6 +85,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             self._is_on = None
         self._activation_delay_sec = entry_infos.get(CONF_CENTRAL_BOILER_ACTIVATION_DELAY_SEC, 0)
         self._keep_alive_boiler_delay_sec = entry_infos.get(CONF_KEEP_ALIVE_BOILER_DELAY_SEC, DEFAULT_KEEP_ALIVE_BOILER_DELAY_SEC)
+        self._dhw_sensor_entity_id = entry_infos.get(CONF_CENTRAL_BOILER_DHW_SENSOR) or None
         self._is_configured = bool(self._service_activate or self._service_deactivate)
         self._keep_alive_boiler_state_enabled = self._keep_alive_boiler_delay_sec > 0 and self._is_configured
         # No command is sent by a reload which does not change the boiler state: keep-alive must go on with the state in place
@@ -94,8 +99,17 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
 
         # Listen to all VTherm state change
         boiler_entity_ids = self._get_all_boiler_entity_ids(force=force)
+        self.stop_listening()
+        if self._dhw_sensor_entity_id:
+            dhw_listener_cancel = async_track_state_change_event(
+                self._hass,
+                [self._dhw_sensor_entity_id],
+                self._on_dhw_state_changed,
+            )
+            self.add_listener(dhw_listener_cancel)
+            _LOGGER.info("%s - Listening to DHW sensor %s for heating window shift", self, self._dhw_sensor_entity_id)
+
         if self.is_ready:
-            self.stop_listening()
             listener_cancel = async_track_state_change_event(
                 self._hass,
                 boiler_entity_ids,
@@ -145,6 +159,26 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         self._vtherms_starting = False
         if self.is_ready:
             await self.calculate_central_boiler_state(None)
+
+    @property
+    def is_dhw_active(self) -> bool:
+        """True if the configured DHW sensor is currently ON."""
+        if not self._dhw_sensor_entity_id or not self._hass:
+            return False
+        state = self._hass.states.get(self._dhw_sensor_entity_id)
+        return state is not None and state.state == STATE_ON
+
+    async def _on_dhw_state_changed(self, event) -> None:
+        """Notify all VTherm cycle schedulers when DHW state changes."""
+        new_state = event.data.get("new_state") if event else None
+        is_active = new_state is not None and new_state.state == STATE_ON
+        component = self._hass.data.get(CLIMATE_DOMAIN)
+        if not component:
+            return
+        for entity in list(component.entities):
+            scheduler = getattr(entity, "cycle_scheduler", None)
+            if scheduler is not None and hasattr(scheduler, "on_dhw_state_changed"):
+                await scheduler.on_dhw_state_changed(is_active)
 
     @property
     def is_configured(self) -> bool:

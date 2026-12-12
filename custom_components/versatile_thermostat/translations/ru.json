@@ -271,13 +271,15 @@
           "central_boiler_activation_service": "Команда включения",
           "central_boiler_deactivation_service": "Команда выключения",
           "central_boiler_activation_delay_sec": "Задержка включения (в секундах)",
-          "keep_alive_boiler_delay_sec": "Задержка keep-alive (секунды)"
+          "keep_alive_boiler_delay_sec": "Задержка keep-alive (секунды)",
+          "central_boiler_dhw_sensor_entity_id": "Датчик активного ГВС (сдвиг окна нагрева)"
         },
         "data_description": {
           "central_boiler_activation_service": "Команда включения центрального котла в формате entity_id/service_name[/attribut:valeur]",
           "central_boiler_deactivation_service": "Команда выключения центрального котла в формате entity_id/service_name[/attribut:valeur]",
           "central_boiler_activation_delay_sec": "Задержка включения (в секундах) перед включением центрального котла после того, как VTherm запросил включение",
-          "keep_alive_boiler_delay_sec": "Задержка в секундах для периодической повторной отправки команды котла, если keep-alive включен. Установите 0, чтобы отключить keep-alive."
+          "keep_alive_boiler_delay_sec": "Задержка в секундах для периодической повторной отправки команды котла, если keep-alive включен. Установите 0, чтобы отключить keep-alive.",
+          "central_boiler_dhw_sensor_entity_id": "Бинарный сенсор работы котла на ГВС (например, binary_sensor.diyless_thermostat_1_dhw_state). Пока сенсор включен, таймер нагрева сдвигается в пределах текущего часа."
         }
       },
       "valve_regulation": {
@@ -645,13 +647,15 @@
           "central_boiler_activation_service": "Команда включения",
           "central_boiler_deactivation_service": "Команда выключения",
           "central_boiler_activation_delay_sec": "Задержка включения (в секундах)",
-          "keep_alive_boiler_delay_sec": "Задержка keep-alive (секунды)"
+          "keep_alive_boiler_delay_sec": "Задержка keep-alive (секунды)",
+          "central_boiler_dhw_sensor_entity_id": "Датчик активного ГВС (сдвиг окна нагрева)"
         },
         "data_description": {
           "central_boiler_activation_service": "Команда включения центрального котла в формате entity_id/service_name[/attribut:valeur]",
           "central_boiler_deactivation_service": "Команда выключения центрального котла в формате entity_id/service_name[/attribut:valeur]",
           "central_boiler_activation_delay_sec": "Задержка включения (в секундах) перед включением центрального котла после того, как VTherm запросил включение",
-          "keep_alive_boiler_delay_sec": "Задержка в секундах для периодической повторной отправки команды котла, если keep-alive включен. Установите 0, чтобы отключить keep-alive."
+          "keep_alive_boiler_delay_sec": "Задержка в секундах для периодической повторной отправки команды котла, если keep-alive включен. Установите 0, чтобы отключить keep-alive.",
+          "central_boiler_dhw_sensor_entity_id": "Бинарный сенсор работы котла на ГВС (например, binary_sensor.diyless_thermostat_1_dhw_state). Пока сенсор включен, таймер нагрева сдвигается в пределах текущего часа."
         }
       },
       "valve_regulation": {
