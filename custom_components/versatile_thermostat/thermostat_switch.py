@@ -190,7 +190,8 @@ class ThermostatOverSwitch(ThermostatProp[UnderlyingSwitch]):
         if self.power_manager.mean_cycle_power is not None:
             added_energy = self.power_manager.mean_cycle_power * float(self._cycle_min) / 60.0
 
-        if self._total_energy is None:
+        was_none = self._total_energy is None
+        if was_none:
             self._total_energy = added_energy
             _LOGGER.debug(
                 "%s - incremente_energy set energy is %s",
@@ -205,8 +206,9 @@ class ThermostatOverSwitch(ThermostatProp[UnderlyingSwitch]):
                 self._total_energy,
             )
 
-        self.update_custom_attributes()
-        self.async_write_ha_state()
+        if was_none or added_energy != 0:
+            self.update_custom_attributes()
+            self.async_write_ha_state()
 
         _LOGGER.debug(
             "%s - added energy is %.3f . Total energy is now: %.3f",

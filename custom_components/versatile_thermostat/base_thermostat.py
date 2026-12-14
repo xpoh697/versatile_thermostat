@@ -199,6 +199,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self._is_central_mode = None
         self._last_central_mode = None
         self._is_used_by_central_boiler = False
+        self._defer_state_write: bool = False
+        self._pending_state_write: bool = False
 
         self._support_flags = None
         # Preset will be initialized from Number entities
@@ -2216,6 +2218,26 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         else:
             action = HVACAction.HEATING
         self._attr_hvac_action = action
+
+    def begin_state_write_batch(self) -> None:
+        """Defer async_write_ha_state calls until end_state_write_batch."""
+        self._defer_state_write = True
+        self._pending_state_write = False
+
+    def end_state_write_batch(self) -> None:
+        """Flush a single coalesced async_write_ha_state if any write was requested."""
+        self._defer_state_write = False
+        if getattr(self, "_pending_state_write", False):
+            self._pending_state_write = False
+            self.update_custom_attributes()
+            super().async_write_ha_state()
+
+    def async_write_ha_state(self) -> None:
+        """Coalesce rapid state writes during a batch (e.g. cycle boundary)."""
+        if getattr(self, "_defer_state_write", False):
+            self._pending_state_write = True
+            return
+        super().async_write_ha_state()
 
     def update_custom_attributes(self):
         """Update the custom extra attributes for the entity"""

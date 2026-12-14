@@ -306,6 +306,7 @@ class CycleScheduler:
             return
 
         pause_start_t = self._dhw_pause_start - self._cycle_start_time
+        shifted = False
         for state in self._states:
             # Only shift normal non-wrapped ON windows that DHW actually overlapped
             if (
@@ -327,6 +328,14 @@ class CycleScheduler:
                             new_off_t - state.off_t,
                         )
                         state.off_t = new_off_t
+                        new_off_time_sec = max(0, int(round(self._cycle_duration_sec - new_off_t)))
+                        state.underlying._off_time_sec = new_off_time_sec
+                        if len(self._states) == 1:
+                            self._thermostat._off_time_sec = new_off_time_sec
+                        shifted = True
+
+        if shifted and callable(getattr(self._thermostat, "update_custom_attributes", None)):
+            self._thermostat.update_custom_attributes()
 
         self._dhw_pause_start = now if still_active else None
 
@@ -747,7 +756,6 @@ class CycleScheduler:
         offsets = compute_circular_offsets(self._cycle_duration_sec, n)
 
         self._states = []
-        self._dhw_pause_start = None
         for i, under in enumerate(self._underlyings):
             state = UnderlyingCycleState(under, offsets[i])
             state.on_t = offsets[i]
@@ -895,16 +903,24 @@ class CycleScheduler:
         if not self.is_cycle_running:
             return
 
-        # Increment energy counter
-        self._thermostat.incremente_energy()
+        begin_batch = getattr(self._thermostat, "begin_state_write_batch", None)
+        end_batch = getattr(self._thermostat, "end_state_write_batch", None)
+        if callable(begin_batch):
+            begin_batch()
+        try:
+            # Increment energy counter
+            self._thermostat.incremente_energy()
 
-        # Restart cycle — cancel_cycle() inside start_cycle will fire the end callback.
-        await self.start_cycle(
-            self._current_hvac_mode,
-            self._current_on_percent,
-            force=True,
-            _from_cycle_end=True,
-        )
+            # Restart cycle — cancel_cycle() inside start_cycle will fire the end callback.
+            await self.start_cycle(
+                self._current_hvac_mode,
+                self._current_on_percent,
+                force=True,
+                _from_cycle_end=True,
+            )
+        finally:
+            if callable(end_batch):
+                end_batch()
 
     def shutdown(self):
         """Cancel pending timers immediately without firing end-of-cycle callbacks.

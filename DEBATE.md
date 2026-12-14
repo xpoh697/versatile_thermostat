@@ -2520,3 +2520,48 @@ Archi предлагает: влить изменения upstream 10.6.5 в в�
 
 1. Для мониторинга — вывести на дашборд климат котла (`climate.mosquitto_broker_diyless_thermostat_manual_mode` / `ch`) и индикаторы `binary_sensor.diyless_thermostat_1_ch_state` и `binary_sensor.diyless_thermostat_1_dhw_state`.
 2. Для защиты от пропуска окна нагрева при ГВС — добавить в наш форк `versatile_thermostat` (в `Central configuration` и `cycle_scheduler.py`) механизм сдвига окна (`off_t`) на время активности датчика ГВС (`binary_sensor.diyless_thermostat_1_dhw_state`), ограниченный концом текущего часового цикла, без закрытия сервоприводов.
+
+
+## [2026-12-14 21:54] Задача: Исправление 3 проблем (evaluate_need_off после unavailable, баги CycleScheduler/DHW/HH:00 спам, Auto-TPI cycle_too_short на радиаторах)
+
+### Archi (Lead Architect - Итерация 1)
+
+Ознакомился с `technical_specification.md` и кодом `underlyings.py`, `cycle_tick_logic.py`, `cycle_scheduler.py`, `thermostat_switch.py`, `auto_tpi_manager.py`, `base_thermostat.py`:
+1. **Задача 1 (`evaluate_need_off` после `unavailable`):**
+   - В `underlyings.py` свойство `last_change` напрямую возвращает `state.last_changed`. При кратковременном `on -> unavailable -> on` HA обновляет `state.last_changed` на момент восстановления, из-за чего `under_dt` сбрасывается в 0, и `evaluate_need_off` ошибочно держит реле включенным еще на 500 секунд (`min_activation_delay`).
+   - Решение: отслеживать в `UnderlyingEntity` последнее реальное изменение валидного состояния (`_last_valid_change` и `_pre_unavailable_state`). Если сущность ушла в `unavailable`/`unknown` из состояния `on` и восстановилась обратно в `on`, `_last_valid_change` сохраняется от исходного включения.
+2. **Задача 2 (`CycleScheduler`: DHW-пауза и спам в `HH:00:00`):**
+   - В `_init_cycle` убрать лишнюю строку `self._dhw_pause_start = None` (строка 750), которая затирала инициализацию на строке 743.
+   - В `_flush_dhw_pause` при сдвиге `state.off_t` обновлять `state.underlying._off_time_sec` (и `self._thermostat._off_time_sec` если один underlying), чтобы сенсоры и keep-alive видели актуальное окончание окна.
+   - Для устранения спама `async_write_ha_state()` в `HH:00:00`: в `_on_master_cycle_end` подавлять промежуточные записи состояния (`incremente_energy`, `_fire_cycle_end_callbacks`), а также в `thermostat_switch.py` не дергать `async_write_ha_state()` в `incremente_energy()`, если `added_energy == 0` и `self._total_energy` уже инициализирован; в конце `start_cycle` делать единую финальную запись состояния.
+3. **Задача 3 (Auto-TPI `cycle_too_short` на радиаторах и раздельный `cycle_min`):**
+   - В `auto_tpi_manager.py` добавить счетчик `_consecutive_short_cycles`: при `>= 3` подряд `cycle_too_short` логировать `WARNING` и отдавать диагностическую рекомендацию в `auto_tpi_learning` / `llm/diagnostics.py`.
+   - Для радиаторных зон (`3rd_thermo`, `3rd_lazienka_thermo`, `3rd_vent_thermo`, `1st_garaz_thermo`) обеспечить возможность задавать отдельный `cycle_min` (20 или 30 мин) с сохранением выравнивания `_get_time_to_next_boundary` (`:00/:20/:40` или `:00/:30`).
+
+### Skeptic (Senior QA/SRE - Итерация 1)
+
+**Критика и 3 пункта контроля безопасности:**
+1. **Риск в Задаче 1, если устройство реально переключилось во время `unavailable`:**
+   Если реле было `off`, ушло в `unavailable` и вернулось в `on`, `_pre_unavailable_state != new_state.state`, значит переключение реально произошло — в этом случае `_last_valid_change` обязан обновиться. А если `off -> unavailable -> off` или `on -> unavailable -> on`, `_last_valid_change` должен оставаться прежним. Также если сейчас `state` = `unavailable`, `last_change` должен возвращать `_last_valid_change`, а не время ухода в `unavailable`.
+2. **Риск в Задаче 2 с подавлением `async_write_ha_state`:**
+   Если подавить `async_write_ha_state` слишком агрессивно (например, при `on_time_sec == 0` или переходе `heating -> idle`), HA не увидит смену `hvac_action`! Нужно гарантировать, что в конце `_on_master_cycle_end` / `start_cycle` (и при реальной смене `hvac_action` или `on_percent`) всегда происходит хотя бы одна запись состояния.
+3. **Риск в Задаче 3 с `use_main_central_config`:**
+   Если просто исключить `CONF_CYCLE_MIN` из `clean_central_config_doublon`, все термостаты с `use_main_central_config=True` перестанут брать `cycle_min=60` из `Central configuration` (потому что у них в `data` уже записаны старые значения). Правильно либо отключать `use_main_central_config` для радиаторных зон (и задавать им `cycle_min=20`/`30`), либо добавить явный флаг/исключение только когда пользователь явно задал индивидуальный `cycle_min`.
+
+### Archi (Lead Architect - Итерация 2)
+
+Ответ на замечания Skeptic:
+1. В `UnderlyingEntity._underlying_changed` проверяем `self._pre_unavailable_state == new_state.state` — сбрасываем `_last_valid_change` только при реальном изменении валидного состояния.
+2. В `CycleScheduler` используем флаг/контекст `_suppress_state_writes` только внутри `_on_master_cycle_end -> incremente_energy` (плюс пропуск `async_write_ha_state` при `added_energy == 0`), а после завершения `start_cycle` делаем единый `update_custom_attributes()` + `async_write_ha_state()`.
+3. Для радиаторных зон на `192.168.100.5` оставляем `Central configuration` рабочим для тёплых полов (`cycle_min=60`), а радиаторным зонам (`3rd_thermo`, `3rd_lazienka_thermo`, `3rd_vent_thermo`, `1st_garaz_thermo`) задаём отдельный `cycle_min = 30` (или `20`) через `use_main_central_config=False` с сохранением `sensor.outside_temperature_min`, `temp_min`, `temp_max`, `step_temperature`. А в `auto_tpi_manager.py` добавляем диагностику `consecutive_short_cycles`.
+
+### Skeptic (Senior QA/SRE - Итерация 2)
+
+Консенсус достигнут в 2 итерации. Все инварианты (`_get_time_to_next_boundary`, `FeatureCentralBoilerManager._on_dhw_state_changed`, `Emergency Overshoot Cutoff`) сохранены. Приступаем к реализации и тестированию.
+
+### Заключение
+
+1. **Задача 1:** Сохранять `_last_valid_change` в `UnderlyingEntity` при восстановлении из `unavailable`/`unknown` в прежнее состояние.
+2. **Задача 2:** Убрать дублирующий сброс `_dhw_pause_start = None` в `_init_cycle`, синхронизировать `_off_time_sec` в `_flush_dhw_pause`, и устранить лишние `async_write_ha_state()` в `HH:00:00`.
+3. **Задача 3:** Добавить диагностику длительной серии `cycle_too_short` в `auto_tpi_manager.py` / `llm/diagnostics.py` и обеспечить раздельный `cycle_min` (20–30 мин) для радиаторных зон с выравниванием по часам.
+4. Покрыть все 3 задачи unit-тестами и прогнать `pytest`.

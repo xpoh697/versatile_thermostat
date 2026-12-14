@@ -221,6 +221,7 @@ class AutoTpiManager:
         self._current_cycle_interrupted: bool = False
         self._central_boiler_off: bool = False
         self._current_is_heating_failure: bool = False
+        self._consecutive_short_cycles: int = 0
 
         # Kint learning window (transient)
         self._kint_window_start: tuple[datetime, float, float] | None = None  # (time, room temperature, duration min)
@@ -241,6 +242,9 @@ class AutoTpiManager:
     def get_filtered_state(self) -> dict:
         """Get the AutoTpiState as a dict, but filtered for public exposure."""
         data = self.state.to_dict()
+        data["consecutive_short_cycles"] = self._consecutive_short_cycles
+        if self._consecutive_short_cycles >= 3:
+            data["cycle_too_short_warning"] = True
 
         # 2. Filter counters if learning session is NOT active (Continuous Kext only)
         if not self.state.autolearn_enabled:
@@ -1450,17 +1454,30 @@ class AutoTpiManager:
 
              # Case 1: Cycle too short (likely forced restart due to preset/temp change or restart)
              if duration_diff < -tolerance:
-                _LOGGER.debug(
-                    "%s - Cycle too short: duration=%.1fmin (expected=%.1fmin). Likely forced restart. Skipping learning.",
-                    self._name,
-                    elapsed_minutes,
-                    expected_duration,
-                )
+                self._consecutive_short_cycles += 1
+                if self._consecutive_short_cycles >= 3:
+                    _LOGGER.warning(
+                        "%s - Auto TPI: %d consecutive cycles skipped as 'cycle_too_short' "
+                        "(duration=%.1fmin, expected=%.1fmin). Consider lowering cycle_min or avoiding frequent interruptions.",
+                        self._name,
+                        self._consecutive_short_cycles,
+                        elapsed_minutes,
+                        expected_duration,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "%s - Cycle too short: duration=%.1fmin (expected=%.1fmin). Likely forced restart. Skipping learning.",
+                        self._name,
+                        elapsed_minutes,
+                        expected_duration,
+                    )
                 self.state.last_learning_status = "cycle_too_short"
                 # We return here because a short cycle shouldn't count towards total_cycles or update stop time
                 # (it was interrupted actively)
                 self.state.cycle_active = False
                 return
+
+             self._consecutive_short_cycles = 0
 
              # Case 2: Cycle too long (Gap/Silence detected)
              if duration_diff > tolerance:

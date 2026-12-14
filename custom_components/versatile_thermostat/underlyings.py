@@ -110,6 +110,8 @@ class UnderlyingEntity:
         # Use UnderlyingStateManager to track underlying entity state
         self._state_manager: UnderlyingStateManager = UnderlyingStateManager(self._hass, on_change=self._underlying_changed)
         self._is_initialized: bool = False
+        self._last_valid_change: datetime | None = None
+        self._pre_unavailable_state: str | None = None
         self._api = VersatileThermostatAPI.get_vtherm_api(hass)
 
     def register_cycle_callback(self, on_start: Callable):
@@ -148,6 +150,9 @@ class UnderlyingEntity:
         """Startup the Entity. Listen to the underlying state changes"""
         # starts listening and can provide the initial cached state.
         self._state_manager.add_underlying_entities([self._entity_id])
+        init_state = self._state_manager.get_state(self._entity_id)
+        if not self._is_unavailable(init_state):
+            self._last_valid_change = init_state.last_changed
 
     @staticmethod
     def _is_unavailable(state: Optional[State]) -> bool:
@@ -161,6 +166,21 @@ class UnderlyingEntity:
         Runs the initial state checks when all underlying entities are initialized.
         """
         _LOGGER.debug("%s - --------> Underlying state change received: '%s'", self, new_state)
+
+        new_unavail = self._is_unavailable(new_state)
+        old_unavail = self._is_unavailable(old_state)
+        if new_unavail:
+            if not old_unavail and old_state is not None:
+                self._pre_unavailable_state = old_state.state
+                if self._last_valid_change is None:
+                    self._last_valid_change = old_state.last_changed
+        elif old_unavail:
+            if self._last_valid_change is None or self._pre_unavailable_state != new_state.state:
+                self._last_valid_change = new_state.last_changed
+            self._pre_unavailable_state = None
+        else:
+            if old_state is None or old_state.state != new_state.state or self._last_valid_change is None:
+                self._last_valid_change = new_state.last_changed
 
         # If not yet initialized and we received a valid initial state, run initial checks
         if not self.is_initialized:
@@ -343,9 +363,11 @@ class UnderlyingEntity:
 
     @property
     def last_change(self) -> datetime | None:
-        """Return the last_changed datetime of the underlying device if known."""
+        """Return the last valid state change datetime, preserving across unavailable/unknown recovery."""
+        if self._last_valid_change is not None:
+            return self._last_valid_change
         state = self._state_manager.get_state(self._entity_id)
-        return state.last_changed if state else None
+        return state.last_changed if state and not self._is_unavailable(state) else None
 
     async def check_and_repair(self) -> bool:
         """Check if the underlying device state matches the desired state and repair if needed.
