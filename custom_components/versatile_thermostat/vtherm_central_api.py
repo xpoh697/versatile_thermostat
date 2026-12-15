@@ -61,6 +61,7 @@ class VersatileThermostatAPI(VThermAPI):
         self._safety_mode = None
         self._central_configuration = None
         self._central_mode_select = None
+        self._central_cycle_min_select = None
         # A dict that will store all Number entities which holds the temperature
         self._number_temperatures = dict()
         self._max_on_percent = None
@@ -208,6 +209,40 @@ class VersatileThermostatAPI(VThermAPI):
     def register_central_mode_select(self, central_mode_select):
         """Register the select entity which holds the central_mode"""
         self._central_mode_select = central_mode_select
+
+    def register_central_cycle_min_select(self, central_cycle_min_select):
+        """Register the select entity which holds the central cycle_min."""
+        self._central_cycle_min_select = central_cycle_min_select
+
+    @property
+    def central_cycle_min(self) -> int | None:
+        """Return the active central cycle_min in minutes, or None if not registered."""
+        if self._central_cycle_min_select is None:
+            return None
+        val = getattr(self._central_cycle_min_select, "current_option", None) or getattr(
+            self._central_cycle_min_select, "state", None
+        )
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return None
+
+    async def notify_central_cycle_min_change(self):
+        """Notify all VTherms using main central config of the new cycle_min."""
+        cycle_min = self.central_cycle_min
+        if cycle_min is None:
+            return
+        component: EntityComponent[ClimateEntity] | None = self.hass.data.get(CLIMATE_DOMAIN)
+        if not component:
+            return
+        for entity in list(component.entities):
+            if (
+                entity.device_info
+                and entity.device_info.get("model", None) == DOMAIN
+                and getattr(entity, "use_main_central_config", False) is True
+                and hasattr(entity, "set_pending_cycle_duration")
+            ):
+                entity.set_pending_cycle_duration(cycle_min)
 
     async def notify_central_mode_change(self, old_central_mode: str | None = None):
         """Notify all VTherm that the central_mode have change"""

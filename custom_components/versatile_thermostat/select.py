@@ -29,10 +29,12 @@ from .const import (
     CONF_THERMOSTAT_TYPE,
     CONF_THERMOSTAT_CENTRAL_CONFIG,
     CONF_THERMOSTAT_CLIMATE,
+    CONF_CYCLE_MIN,
     CONF_USE_AUTO_START_STOP_FEATURE,
     CONF_AUTO_START_STOP_MIGRATED_BY,
     CENTRAL_MODE_AUTO,
     CENTRAL_MODES,
+    CENTRAL_CYCLE_MIN_OPTIONS,
     AUTO_START_STOP_STOP_MODE_OFF,
     AUTO_START_STOP_STOP_MODE_FAN_ONLY,
     AUTO_START_STOP_STOP_MODE_DRY,
@@ -59,6 +61,7 @@ async def async_setup_entry(
 
     if vt_type == CONF_THERMOSTAT_CENTRAL_CONFIG:
         entities.append(CentralModeSelect(hass, unique_id, name, entry.data))
+        entities.append(CentralCycleMinSelect(hass, unique_id, name, entry.data))
     elif vt_type == CONF_THERMOSTAT_CLIMATE:
         if (
             entry.data.get(CONF_USE_AUTO_START_STOP_FEATURE) is True
@@ -133,6 +136,82 @@ class CentralModeSelect(SelectEntity, RestoreEntity):
         api: VersatileThermostatAPI = VersatileThermostatAPI.get_vtherm_api(self.hass)
         # Update all VTherm states
         await api.notify_central_mode_change(old_central_mode)
+
+    def __str__(self) -> str:
+        return f"VersatileThermostat-{self.name}"
+
+
+class CentralCycleMinSelect(SelectEntity, RestoreEntity):
+    """Representation of the central cycle duration (cycle_min) selector."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, hass: HomeAssistant, unique_id: str, name: str, entry_infos: ConfigData):
+        """Initialize the central cycle_min select entity."""
+        self.hass = hass
+        self._config_id = unique_id
+        self._device_name = entry_infos.get(CONF_NAME)
+        self._attr_name = "Cycle Min"
+        self._attr_unique_id = "central_configuration_cycle_min"
+        self._attr_translation_key = "central_configuration_cycle_min"
+        self._attr_entity_category = EntityCategory.CONFIG
+        self._attr_options = CENTRAL_CYCLE_MIN_OPTIONS
+
+        raw_cycle = entry_infos.get(CONF_CYCLE_MIN, 60)
+        try:
+            target = int(float(raw_cycle))
+            default_opt = min(CENTRAL_CYCLE_MIN_OPTIONS, key=lambda o: abs(int(o) - target))
+        except (ValueError, TypeError):
+            default_opt = "60"
+        self._attr_current_option = default_opt
+
+    @property
+    def icon(self) -> str:
+        return "mdi:timer-cog-outline"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return the device info."""
+        return DeviceInfo(
+            entry_type=None,
+            identifiers={(DOMAIN, self._config_id)},
+            name=self._device_name,
+            manufacturer=DEVICE_MANUFACTURER,
+            model=DOMAIN,
+        )
+
+    @overrides
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+
+        old_state = await self.async_get_last_state()
+        _LOGGER.debug("%s - Calling async_added_to_hass old_state is %s", self, old_state)
+        if old_state is not None and old_state.state in CENTRAL_CYCLE_MIN_OPTIONS:
+            self._attr_current_option = old_state.state
+
+        api: VersatileThermostatAPI = VersatileThermostatAPI.get_vtherm_api(self.hass)
+        api.register_central_cycle_min_select(self)
+        await api.notify_central_cycle_min_change()
+
+    @overrides
+    async def async_select_option(self, option: str) -> None:
+        """Change the selected cycle_min option."""
+        old_option = self._attr_current_option
+        if option == old_option or option not in CENTRAL_CYCLE_MIN_OPTIONS:
+            return
+
+        write_event_log(_LOGGER, self, f"Central cycle_min is being changed from {old_option} to {option}")
+        self._attr_current_option = option
+        if self.hass is not None:
+            self.async_write_ha_state()
+            api: VersatileThermostatAPI = VersatileThermostatAPI.get_vtherm_api(self.hass)
+            await api.notify_central_cycle_min_change()
+
+    @overrides
+    def select_option(self, option: str) -> None:
+        """Change the selected option synchronously."""
+        if self.hass is not None:
+            self.hass.create_task(self.async_select_option(option))
 
     def __str__(self) -> str:
         return f"VersatileThermostat-{self.name}"

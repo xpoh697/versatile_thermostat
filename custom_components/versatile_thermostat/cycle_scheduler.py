@@ -162,6 +162,8 @@ class CycleScheduler:
         self._is_valve_mode: bool = self._detect_valve_mode()
         # DHW pause tracking (when central boiler switches to hot water)
         self._dhw_pause_start: float | None = None
+        # Pending cycle duration change (applied at next cycle boundary)
+        self._pending_cycle_duration_sec: float | None = None
 
     @property
     def is_cycle_running(self) -> bool:
@@ -182,6 +184,62 @@ class CycleScheduler:
     def is_valve_mode(self) -> bool:
         """Return True if managing valve underlyings (passthrough mode)."""
         return self._is_valve_mode
+
+    @property
+    def pending_cycle_min(self) -> int | None:
+        """Return the queued cycle duration in minutes, or None."""
+        if self._pending_cycle_duration_sec is None:
+            return None
+        return max(1, int(round(self._pending_cycle_duration_sec / 60.0)))
+
+    def _apply_cycle_duration(self, new_duration_sec: float, recalculate_idle: bool = False) -> None:
+        """Apply a new cycle duration to the scheduler, thermostat, and Auto-TPI manager."""
+        self._cycle_duration_sec = float(new_duration_sec)
+        new_cycle_min = max(1, int(round(self._cycle_duration_sec / 60.0)))
+        self._thermostat._cycle_min = new_cycle_min
+
+        auto_tpi = getattr(self._thermostat, "auto_tpi_manager", None)
+        if auto_tpi is not None:
+            auto_tpi._cycle_min = new_cycle_min
+
+        if recalculate_idle:
+            if self._current_hvac_mode == VThermHvacMode_OFF or self._current_hvac_mode is None:
+                on_time_sec = 0
+                off_time_sec = int(self._cycle_duration_sec)
+            else:
+                on_time_sec, off_time_sec, _ = calculate_cycle_times(
+                    self._current_on_percent,
+                    new_cycle_min,
+                    self.min_activation_delay,
+                    self.min_deactivation_delay,
+                )
+            self._thermostat._on_time_sec = on_time_sec
+            self._thermostat._off_time_sec = off_time_sec
+            for under in self._underlyings:
+                under._on_time_sec = on_time_sec
+                under._off_time_sec = off_time_sec
+
+        if callable(getattr(self._thermostat, "update_custom_attributes", None)):
+            self._thermostat.update_custom_attributes()
+        if recalculate_idle and callable(getattr(self._thermostat, "async_write_ha_state", None)):
+            self._thermostat.async_write_ha_state()
+
+    def set_pending_cycle_duration(self, cycle_min: int) -> None:
+        """Queue a cycle_min change for the next boundary, or apply immediately if idle/off."""
+        new_duration_sec = float(max(1, int(cycle_min)) * 60)
+        if abs(new_duration_sec - self._cycle_duration_sec) < 1e-6:
+            self._pending_cycle_duration_sec = None
+            if callable(getattr(self._thermostat, "update_custom_attributes", None)):
+                self._thermostat.update_custom_attributes()
+            return
+
+        if not self.is_cycle_running or self._current_hvac_mode == VThermHvacMode_OFF:
+            self._pending_cycle_duration_sec = None
+            self._apply_cycle_duration(new_duration_sec, recalculate_idle=True)
+        else:
+            self._pending_cycle_duration_sec = new_duration_sec
+            if callable(getattr(self._thermostat, "update_custom_attributes", None)):
+                self._thermostat.update_custom_attributes()
 
     def _detect_valve_mode(self) -> bool:
         """Detect if underlyings are valves by checking entity_type."""
@@ -394,6 +452,12 @@ class CycleScheduler:
             on_percent, valve_retained = self._resolve_valve_on_percent(on_percent, force=force)
             if valve_retained:
                 alterations = alterations | {CommandAlteration.VALVE_RETAINED}
+
+        if self._pending_cycle_duration_sec is not None and (force or _from_cycle_end or not self.is_cycle_running):
+            if self.is_cycle_running:
+                await self._cancel_cycle_impl(_restarting=True)
+            self._apply_cycle_duration(self._pending_cycle_duration_sec, recalculate_idle=False)
+            self._pending_cycle_duration_sec = None
 
         cycle_min = self._cycle_duration_sec / 60
         on_time_sec, off_time_sec, forced_by_timing = calculate_cycle_times(

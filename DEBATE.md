@@ -2565,3 +2565,45 @@ Archi предлагает: влить изменения upstream 10.6.5 в в�
 2. **Задача 2:** Убрать дублирующий сброс `_dhw_pause_start = None` в `_init_cycle`, синхронизировать `_off_time_sec` в `_flush_dhw_pause`, и устранить лишние `async_write_ha_state()` в `HH:00:00`.
 3. **Задача 3:** Добавить диагностику длительной серии `cycle_too_short` в `auto_tpi_manager.py` / `llm/diagnostics.py` и обеспечить раздельный `cycle_min` (20–30 мин) для радиаторных зон с выравниванием по часам.
 4. Покрыть все 3 задачи unit-тестами и прогнать `pytest`.
+
+
+## [2026-12-15 17:16] Задача: Динамическое переключение cycle_min через Central configuration (select.central_configuration_cycle_min)
+
+### Archi (Lead Architect - Итерация 1)
+
+Ознакомился с `technical_specification.md`, `select.py`, `vtherm_central_api.py`, `cycle_scheduler.py` и `base_thermostat.py`:
+1. **Сущность управления (`select.py` + `vtherm_central_api.py`):**
+   - Добавить `CentralCycleMinSelect(SelectEntity, RestoreEntity)` при `CONF_THERMOSTAT_CENTRAL_CONFIG` с `unique_id = "central_configuration_cycle_min"`, `_attr_has_entity_name = True`, `_attr_name = "Cycle Min"`, опциями `["30", "60", "90", "120"]` и `EntityCategory.CONFIG` (итоговый `entity_id`: `select.central_configuration_cycle_min`).
+   - При старте восстанавливать значение через `RestoreEntity` (фолбэк — ближайшее допустимое к `CONF_CYCLE_MIN` из `Central configuration`).
+   - При изменении опции обновлять `api.central_cycle_min` и вызывать `set_pending_cycle_duration(int(option))` на всех VTherm с `use_main_central_config == True`.
+2. **Отложенное переключение в `CycleScheduler`:**
+   - Добавить `self._pending_cycle_duration_sec: float | None = None` и `set_pending_cycle_duration(cycle_min: int)`.
+   - Если цикл не запущен или термостат в `OFF` — применять сразу. Если цикл запущен (включая ветку `on_time_sec <= 0` с активным `_cycle_end_unsub`) — сохранять в `_pending_cycle_duration_sec`.
+   - В `start_cycle` при перезапуске цикла строго **после** завершения старого цикла (`_cancel_cycle_impl`, подсчёт `e_eff` и вызов `Auto-TPI` по старому `cycle_min`), но **до** `calculate_cycle_times` и `_get_time_to_next_boundary` нового цикла — применять `_pending_cycle_duration_sec`.
+
+### Skeptic (Senior QA/SRE - Итерация 1)
+
+**Критика и 3 пункта контроля безопасности:**
+1. **Порядок расчёта `e_eff` при смене `cycle_min`:**
+   В текущей реализации `start_cycle()` вызов `calculate_cycle_times()` идёт в начале метода (строка 336), а `_cancel_cycle_impl(_restarting=True)` (где считается `realized_e_eff`) — позже (строка 418). Если обновить `self._cycle_duration_sec` до `_cancel_cycle_impl`, `e_eff` старого цикла посчитается по новой длине! Необходимо сначала завершить старый цикл через `_cancel_cycle_impl(_restarting=True)`, затем переключить `_cycle_duration_sec`, и только потом рассчитывать новый цикл.
+2. **Изоляция зон с собственным `cycle_min`:**
+   Термостаты с `use_main_central_config == False` (например, если радиаторная зона настроена индивидуально) ни при восстановлении на старте, ни при переключении `select` не должны менять свой `cycle_min`.
+3. **Граничные случаи при переключении `60 → 120` в нечётный час:**
+   В 13:00 при переходе `60 → 120` `_get_time_to_next_boundary()` вернёт `3600s` (до 14:00), а `elapsed = 3600s`. Если `on_time_sec <= 3600s`, в `_tick` точка `current_t (3600) >= off_t`, поэтому контур корректно останется выключенным до 14:00. Проверить это отдельным unit-тестом.
+
+### Archi (Lead Architect - Итерация 2)
+
+Согласовано по всем 3 пунктам:
+1. В `start_cycle` при наличии `_pending_cycle_duration_sec` (и `force` / `_from_cycle_end`) сначала вызываем `await self._cancel_cycle_impl(_restarting=True)` с **старым** `_cycle_duration_sec`, затем применяем `_pending_cycle_duration_sec` к `_cycle_duration_sec`, `thermostat._cycle_min` и `auto_tpi_manager._cycle_min`, и только потом считаем `calculate_cycle_times` и `_get_time_to_next_boundary`.
+2. Проверяем `entity.use_main_central_config is True` в `notify_central_cycle_min_change` и `BaseThermostat.post_init`.
+3. Покрываем все сценарии (`60→120` чётный/нечётный час, `120→60`, `OFF` / `on_percent=0`, `RestoreEntity`, изоляция `use_main_central_config=False`) unit-тестами.
+
+### Skeptic (Senior QA/SRE - Итерация 2)
+
+Консенсус достигнут в 2 итерации. Приступаем к реализации.
+
+### Заключение
+
+1. Добавить `CentralCycleMinSelect` (`select.central_configuration_cycle_min`) с `RestoreEntity` и опциями `["30", "60", "90", "120"]` в `select.py`, `const.py`, `vtherm_central_api.py` и переводах.
+2. Реализовать безопасное отложенное переключение `cycle_min` на границе цикла в `cycle_scheduler.py` и `base_thermostat.py` без искажения `e_eff` и `Auto-TPI` и с сохранением `_get_time_to_next_boundary` и `_flush_dhw_pause`.
+3. Написать unit-тесты и прогнать `pytest`.

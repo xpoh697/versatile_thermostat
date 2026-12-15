@@ -40,6 +40,7 @@ def _ensure_ha_stubs():
     ha_const.UnitOfPower = types.SimpleNamespace(WATT="W", KILO_WATT="kW")
     ha_const.UnitOfEnergy = types.SimpleNamespace(WATT_HOUR="Wh", KILO_WATT_HOUR="kWh")
     ha_const.UnitOfTime = types.SimpleNamespace(SECONDS="s", MINUTES="min", HOURS="h")
+    ha_const.EntityCategory = types.SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic")
     ha_const.EVENT_HOMEASSISTANT_START = "homeassistant_start"
     ha_const.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"
     ha_const.SERVICE_RELOAD = "reload"
@@ -114,6 +115,7 @@ def _ensure_ha_stubs():
     ha_helpers_entity.DeviceInfo = dict
     ha_helpers_dr = types.ModuleType("homeassistant.helpers.device_registry")
     ha_helpers_dr.DeviceInfo = dict
+    ha_helpers_dr.DeviceEntryType = types.SimpleNamespace(SERVICE="service")
     ha_helpers_dr.async_get = MagicMock()
     ha_helpers_er = types.ModuleType("homeassistant.helpers.entity_registry")
     ha_helpers_er.async_get = MagicMock()
@@ -244,7 +246,14 @@ def _ensure_ha_stubs():
         m.BinarySensorEntity = object
         m.BinarySensorDeviceClass = types.SimpleNamespace(WINDOW="window", MOTION="motion", DOOR="door")
         m.SwitchEntity = object
-        m.SelectEntity = object
+        class _SelectEntity:
+            @property
+            def current_option(self):
+                return getattr(self, "_attr_current_option", None)
+
+            def async_write_ha_state(self):
+                pass
+        m.SelectEntity = _SelectEntity
         m.SERVICE_SET_VALUE = "set_value"
         m.ATTR_VALUE = "value"
         m.ATTR_MIN = "min"
@@ -303,6 +312,11 @@ from custom_components.versatile_thermostat.cycle_scheduler import CycleSchedule
 from custom_components.versatile_thermostat.underlyings import UnderlyingEntity, UnderlyingEntityType  # noqa: E402
 from custom_components.versatile_thermostat.auto_tpi_manager import AutoTpiManager  # noqa: E402
 from custom_components.versatile_thermostat.feature_central_boiler_manager import FeatureCentralBoilerManager  # noqa: E402
+from custom_components.versatile_thermostat.select import CentralCycleMinSelect  # noqa: E402
+from custom_components.versatile_thermostat.vtherm_central_api import VersatileThermostatAPI  # noqa: E402
+from custom_components.versatile_thermostat.cycle_tick_logic import compute_target_state  # noqa: E402
+from custom_components.versatile_thermostat.const import DOMAIN, CONF_NAME, CONF_CYCLE_MIN, CONF_THERMOSTAT_CENTRAL_CONFIG, CONF_THERMOSTAT_TYPE  # noqa: E402
+from custom_components.versatile_thermostat.vtherm_hvac_mode import VThermHvacMode_HEAT, VThermHvacMode_OFF  # noqa: E402
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -387,8 +401,11 @@ def _make_scheduler(cycle_duration_sec=3600):
     hass = MagicMock()
     thermostat = MagicMock()
     thermostat.name = "TestThermo"
+    thermostat._cycle_min = cycle_duration_sec // 60
     thermostat._on_time_sec = 1200
     thermostat._off_time_sec = 2400
+    thermostat.external_manager.async_on_underlying_power = AsyncMock()
+    thermostat.inhibition_manager.is_inhibited = False
     under = MagicMock()
     under.entity_type = UnderlyingEntityType.SWITCH
     under._on_time_sec = 1200
@@ -531,3 +548,175 @@ def test_wall_clock_boundary_alignment_20_30_60():
             rem_mid = scheduler._get_time_to_next_boundary()
             expected = {20: 300.0, 30: 900.0, 60: 2700.0}[cycle_min]
             assert rem_mid == expected
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Dynamic Central cycle_min switching tests
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_dynamic_cycle_min_60_to_120_even_and_odd_hours():
+    """60 -> 120 keeps running cycle, computes old e_eff at 60m, and aligns to even hours."""
+    scheduler, thermostat, under = _make_scheduler(3600)
+    scheduler._tick_unsub = MagicMock()
+    scheduler._cycle_end_unsub = MagicMock()
+    scheduler._current_hvac_mode = VThermHvacMode_HEAT
+    scheduler._current_on_percent = 0.25
+    scheduler._set_active_cycle(VThermHvacMode_HEAT, 900, 2700, 0.25)
+    scheduler._cycle_start_time = 1000.0
+    scheduler._penalty = 0.0
+    thermostat._cycle_min = 60
+    thermostat.auto_tpi_manager = MagicMock(_cycle_min=60)
+    under.turn_on = AsyncMock(return_value=True)
+    under.turn_off = AsyncMock(return_value=True)
+    under.is_device_active = False
+    under.is_on_part_running = False
+    under.last_change = None
+
+    # Start real 60m cycle at 13:00:00
+    dt_start = datetime(2026, 12, 15, 13, 0, 0, tzinfo=timezone.utc)
+    with patch("homeassistant.util.dt.now", return_value=dt_start), \
+         patch("time.time", return_value=1000.0):
+        await scheduler.start_cycle(VThermHvacMode_HEAT, 0.25, force=True)
+
+    # Queue 120 min while cycle is running: must NOT interrupt current 60m cycle
+    scheduler.set_pending_cycle_duration(120)
+    assert scheduler._cycle_duration_sec == 3600.0
+    assert scheduler.pending_cycle_min == 120
+    assert thermostat._cycle_min == 60
+
+    recorded_e_eff = []
+
+    async def on_end(e_eff, elapsed_ratio, **kwargs):
+        # Verify old cycle_duration_sec (3600) was used for e_eff!
+        recorded_e_eff.append((e_eff, scheduler._cycle_duration_sec))
+
+    scheduler.register_cycle_end_callback(on_end)
+
+    # Case A: Boundary at even hour (14:00:00)
+    dt_even = datetime(2026, 12, 15, 14, 0, 0, tzinfo=timezone.utc)
+    with patch("homeassistant.util.dt.now", return_value=dt_even), \
+         patch("time.time", return_value=4600.0):
+        await scheduler.start_cycle(VThermHvacMode_HEAT, 0.25, force=True, _from_cycle_end=True)
+
+    assert recorded_e_eff[0][1] == 3600.0
+    assert abs(recorded_e_eff[0][0] - 0.25) < 1e-6
+    assert scheduler._cycle_duration_sec == 7200.0
+    assert scheduler.pending_cycle_min is None
+    assert thermostat._cycle_min == 120
+    assert thermostat.auto_tpi_manager._cycle_min == 120
+    assert thermostat._on_time_sec == 1800  # 25% of 120m = 30m
+    assert thermostat._off_time_sec == 5400
+
+    # Case B: Boundary at odd hour (13:00:00) -> waits until 14:00 without turning on when on_time <= 3600s
+    scheduler2, thermo2, _ = _make_scheduler(3600)
+    scheduler2._tick_unsub = MagicMock()
+    scheduler2._cycle_end_unsub = MagicMock()
+    scheduler2._current_hvac_mode = VThermHvacMode_HEAT
+    scheduler2._current_on_percent = 0.25
+    scheduler2.set_pending_cycle_duration(120)
+
+    dt_odd = datetime(2026, 12, 15, 13, 0, 0, tzinfo=timezone.utc)
+    with patch("homeassistant.util.dt.now", return_value=dt_odd):
+        rem = scheduler2._get_time_to_next_boundary()
+        # Simulate applying pending at 13:00
+        scheduler2._apply_cycle_duration(7200.0, recalculate_idle=False)
+        rem_after = scheduler2._get_time_to_next_boundary()
+        assert rem == 3600.0
+        assert rem_after == 3600.0
+        elapsed = (7200.0 - rem_after) % 7200.0
+        assert elapsed == 3600.0
+        target_is_on, _, _ = compute_target_state(0.0, 1800.0, elapsed, 7200.0)
+        assert target_is_on is False
+
+
+@pytest.mark.asyncio
+async def test_dynamic_cycle_min_120_to_60_recalculates_with_min_activation():
+    """120 -> 60 recalculates on_time_sec/off_time_sec and applies minimal_activation_delay."""
+    scheduler, thermostat, under = _make_scheduler(7200)
+    scheduler._tick_unsub = MagicMock()
+    scheduler._cycle_end_unsub = MagicMock()
+    scheduler._current_hvac_mode = VThermHvacMode_HEAT
+    scheduler._current_on_percent = 0.10  # 720s (>500s) at 120m, 360s (<500s -> 0s) at 60m
+    under.is_device_active = False
+    under.turn_off = AsyncMock(return_value=True)
+
+    scheduler.set_pending_cycle_duration(60)
+    assert scheduler.pending_cycle_min == 60
+
+    dt_even = datetime(2026, 12, 15, 14, 0, 0, tzinfo=timezone.utc)
+    with patch("homeassistant.util.dt.now", return_value=dt_even):
+        await scheduler.start_cycle(VThermHvacMode_HEAT, 0.10, force=True, _from_cycle_end=True)
+
+    assert scheduler._cycle_duration_sec == 3600.0
+    assert thermostat._cycle_min == 60
+    assert thermostat._on_time_sec == 0
+    assert thermostat._off_time_sec == 3600
+
+
+def test_dynamic_cycle_min_off_vs_zero_on_percent():
+    """When HVAC is OFF, cycle_min applies immediately; when HEAT with on_percent=0 running, it queues."""
+    # 1. Thermostat OFF -> applies immediately
+    sched_off, thermo_off, _ = _make_scheduler(3600)
+    sched_off._current_hvac_mode = VThermHvacMode_OFF
+    sched_off.set_pending_cycle_duration(120)
+    assert sched_off._cycle_duration_sec == 7200.0
+    assert thermo_off._cycle_min == 120
+    assert sched_off.pending_cycle_min is None
+
+    # 2. Thermostat HEAT with on_percent=0 (cycle_end_unsub active) -> queues for boundary
+    sched_zero, thermo_zero, _ = _make_scheduler(3600)
+    sched_zero._current_hvac_mode = VThermHvacMode_HEAT
+    sched_zero._current_on_percent = 0.0
+    sched_zero._cycle_end_unsub = MagicMock()  # cycle running in 0% branch
+    sched_zero.set_pending_cycle_duration(120)
+    assert sched_zero._cycle_duration_sec == 3600.0
+    assert thermo_zero._cycle_min == 60
+    assert sched_zero.pending_cycle_min == 120
+
+
+@pytest.mark.asyncio
+async def test_central_cycle_min_select_restore_and_isolation():
+    """CentralCycleMinSelect restores persisted option and only updates VTherms with use_main_central_config=True."""
+    hass = MagicMock()
+    hass.data = {DOMAIN: {}}
+    api = VersatileThermostatAPI.get_vtherm_api(hass)
+
+    vtherm_central = MagicMock()
+    vtherm_central.device_info = {"model": DOMAIN}
+    vtherm_central.use_main_central_config = True
+
+    vtherm_custom = MagicMock()
+    vtherm_custom.device_info = {"model": DOMAIN}
+    vtherm_custom.use_main_central_config = False
+
+    comp = MagicMock()
+    comp.entities = [vtherm_central, vtherm_custom]
+    hass.data["climate"] = comp
+
+    sel = CentralCycleMinSelect(
+        hass,
+        "central_id",
+        "Central configuration",
+        {CONF_NAME: "Central configuration", CONF_CYCLE_MIN: 60, CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_CENTRAL_CONFIG},
+    )
+    assert sel._attr_unique_id == "central_configuration_cycle_min"
+    assert sel._attr_options == ["30", "60", "90", "120"]
+    assert sel._attr_current_option == "60"
+
+    # Simulate RestoreEntity returning "120" on restart
+    sel.async_get_last_state = AsyncMock(return_value=State("select.central_configuration_cycle_min", "120"))
+    with patch("custom_components.versatile_thermostat.select.SelectEntity.async_added_to_hass", new=AsyncMock(), create=True):
+        await sel.async_added_to_hass()
+
+    assert sel._attr_current_option == "120"
+    assert api.central_cycle_min == 120
+    vtherm_central.set_pending_cycle_duration.assert_called_once_with(120)
+    vtherm_custom.set_pending_cycle_duration.assert_not_called()
+
+    # Change option to "30"
+    await sel.async_select_option("30")
+    assert sel._attr_current_option == "30"
+    assert api.central_cycle_min == 30
+    vtherm_central.set_pending_cycle_duration.assert_called_with(30)
+    vtherm_custom.set_pending_cycle_duration.assert_not_called()

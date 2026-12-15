@@ -993,6 +993,9 @@
             }
         },
         "select": {
+            "central_configuration_cycle_min": {
+                "name": "Cycle Min"
+            },
             "auto_start_stop_stop_mode": {
                 "name": "Auto start/stop stop mode",
                 "state": {

@@ -198,6 +198,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
 
         self._is_central_mode = None
         self._last_central_mode = None
+        self._use_main_central_config: bool = False
         self._is_used_by_central_boiler = False
         self._defer_state_write: bool = False
         self._pending_state_write: bool = False
@@ -405,10 +406,15 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self._attr_preset_modes = []
         self._vtherm_preset_modes = []
 
+        self._use_main_central_config = entry_infos.get(CONF_USE_MAIN_CENTRAL_CONFIG) is True
+
         try:
             self._cycle_min = max(1, int(float(entry_infos.get(CONF_CYCLE_MIN, 60))))
         except (ValueError, TypeError):
             self._cycle_min = 60
+
+        if self._use_main_central_config and api.central_cycle_min is not None:
+            self._cycle_min = max(1, int(api.central_cycle_min))
 
         # Initialize underlying entities (will be done in subclasses)
         self._underlyings = []
@@ -1494,6 +1500,19 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         return self._cycle_scheduler
 
     @property
+    def use_main_central_config(self) -> bool:
+        """Return True if this thermostat uses the main central configuration."""
+        return getattr(self, "_use_main_central_config", False)
+
+    def set_pending_cycle_duration(self, cycle_min: int) -> None:
+        """Queue or apply a dynamic cycle_min change."""
+        new_cycle_min = max(1, int(cycle_min))
+        if self._cycle_scheduler is not None:
+            self._cycle_scheduler.set_pending_cycle_duration(new_cycle_min)
+        else:
+            self._cycle_min = new_cycle_min
+
+    @property
     def underlyings(self) -> list:
         """Return the list of underlying entities."""
         return self._underlyings
@@ -2318,6 +2337,12 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                 "max_on_percent": self._max_on_percent,
                 "have_valve_regulation": self.have_valve_regulation,
                 "cycle_min": self._cycle_min,
+                **(
+                    {"pending_cycle_min": self._cycle_scheduler.pending_cycle_min}
+                    if self._cycle_scheduler is not None
+                    and getattr(self._cycle_scheduler, "pending_cycle_min", None) is not None
+                    else {}
+                ),
                 CONF_POWER_UNIT: self.power_manager.power_unit,
             },
             "preset_temperatures": {
