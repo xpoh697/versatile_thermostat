@@ -119,6 +119,7 @@ def _ensure_ha_stubs():
     ha_helpers_dr.async_get = MagicMock()
     ha_helpers_er = types.ModuleType("homeassistant.helpers.entity_registry")
     ha_helpers_er.async_get = MagicMock()
+    ha_helpers_er.async_entries_for_config_entry = MagicMock(return_value=[])
     ha_helpers_er.DeletedRegistryEntry = MagicMock
     ha_helpers_er.RegistryEntry = MagicMock
     ha_helpers_template = types.ModuleType("homeassistant.helpers.template")
@@ -154,6 +155,7 @@ def _ensure_ha_stubs():
     ha_helpers_service.async_register_admin_service = MagicMock()
     ha_helpers_typing = types.ModuleType("homeassistant.helpers.typing")
     ha_helpers_typing.ConfigType = dict
+    ha_helpers_typing.UNDEFINED = object()
     ha_helpers.condition = MagicMock()
 
     ha_exc = types.ModuleType("homeassistant.exceptions")
@@ -267,7 +269,16 @@ def _ensure_ha_stubs():
     sys.modules["homeassistant.components.http"] = ha_http
     sys.modules["homeassistant.components.http.auth"] = ha_http_auth
 
+    ha_util_hass_dict = types.ModuleType("homeassistant.util.hass_dict")
+
+    class _HassKey(str):
+        def __class_getitem__(cls, item):
+            return cls
+
+    ha_util_hass_dict.HassKey = _HassKey
+
     sys.modules.update({
+        "homeassistant.util.hass_dict": ha_util_hass_dict,
         "homeassistant": ha,
         "homeassistant.const": ha_const,
         "homeassistant.core": ha_core,

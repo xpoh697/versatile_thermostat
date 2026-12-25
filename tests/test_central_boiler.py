@@ -6,7 +6,7 @@
 import asyncio
 import logging
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from unittest.mock import patch, AsyncMock, MagicMock, PropertyMock
 
@@ -115,6 +115,23 @@ async def test_central_boiler_power_threshold_uses_the_sensor_unit(
     central_boiler_manager._total_power_active_threshold_number_entity.native_value = 2.0
 
     assert central_boiler_manager.is_total_power_active_for_boiler_exceeded is False
+
+
+async def test_central_boiler_power_threshold_keeps_decimal_values(
+    hass: HomeAssistant,
+) -> None:
+    """A decimal kW threshold set on the number entity must not be truncated."""
+    central_boiler_manager = FeatureCentralBoilerManager(hass, MagicMock())
+    central_boiler_manager._total_power_active_threshold_number_entity = MagicMock(
+        native_value=0.2,
+        native_unit_of_measurement=UnitOfPower.KILO_WATT,
+    )
+
+    assert central_boiler_manager.total_power_active_for_boiler_threshold == 0.2
+
+    central_boiler_manager._total_power_active_threshold_number_entity.native_value = 1.5
+
+    assert central_boiler_manager.total_power_active_for_boiler_threshold == 1.5
 
 
 async def test_boiler_power_threshold_restores_legacy_watts_in_kilowatts(
@@ -585,6 +602,16 @@ async def test_update_central_boiler_state_multiple(
     assert boiler_binary_sensor.extra_state_attributes["central_boiler_manager"]["total_power_active_for_boiler"] == 0
     assert boiler_binary_sensor.extra_state_attributes["central_boiler_manager"]["total_power_active_for_boiler_threshold"] == 1000
 
+    async def wait_for_boiler(nb_active: int, boiler_state: str, total_power: int = 0):
+        """Wait until the boiler sensors reflect the expected active devices"""
+        await wait_for_local_condition(
+            lambda: api.central_boiler_manager.nb_active_device_for_boiler == nb_active
+            and nb_device_active_sensor.state == nb_active
+            and boiler_binary_sensor.state == boiler_state
+            and total_power_active_sensor.state == total_power,
+            hass=hass,
+        )
+
     #
     # 1. start a first heater
     #
@@ -592,8 +619,7 @@ async def test_update_central_boiler_state_multiple(
     await switch1.async_turn_on()
     switch1.async_write_ha_state()
     await hass.async_block_till_done()
-    # Wait for state event propagation
-    await asyncio.sleep(0.5)
+    await wait_for_boiler(1, STATE_OFF)
 
     assert entity.hvac_action == HVACAction.HEATING
     assert entity.device_actives == ["switch.switch1"]
@@ -622,9 +648,8 @@ async def test_update_central_boiler_state_multiple(
     assert switch2.is_on is False
     await switch2.async_turn_on()
     switch2.async_write_ha_state()
-    # Wait for state event propagation
     await hass.async_block_till_done()
-    await asyncio.sleep(0.5)
+    await wait_for_boiler(2, STATE_OFF)
 
     assert entity.hvac_action == HVACAction.HEATING
     assert entity.device_actives == ["switch.switch1", "switch.switch2"]
@@ -656,9 +681,8 @@ async def test_update_central_boiler_state_multiple(
     assert switch3.is_on is False
     await switch3.async_turn_on()
     switch3.async_write_ha_state()
-    # Wait for state event propagation
     await hass.async_block_till_done()
-    await asyncio.sleep(0.5)
+    await wait_for_boiler(3, STATE_ON)
 
     assert entity.hvac_action == HVACAction.HEATING
 
@@ -690,9 +714,8 @@ async def test_update_central_boiler_state_multiple(
     assert switch4.is_on is False
     await switch4.async_turn_on()
     switch4.async_write_ha_state()
-    # Wait for state event propagation
     await hass.async_block_till_done()
-    await asyncio.sleep(0.5)
+    await wait_for_boiler(4, STATE_ON)
 
     assert entity.hvac_action == HVACAction.HEATING
 
@@ -720,8 +743,8 @@ async def test_update_central_boiler_state_multiple(
     assert switch1.is_on is True
     await switch1.async_turn_off()
     switch1.async_write_ha_state()
-    # Wait for state event propagation
-    await asyncio.sleep(0.5)
+    await hass.async_block_till_done()
+    await wait_for_boiler(3, STATE_ON)
 
     assert entity.hvac_action == HVACAction.HEATING
 
@@ -749,8 +772,8 @@ async def test_update_central_boiler_state_multiple(
     assert switch4.is_on is True
     await switch4.async_turn_off()
     switch4.async_write_ha_state()
-    # Wait for state event propagation
-    await asyncio.sleep(0.5)
+    await hass.async_block_till_done()
+    await wait_for_boiler(2, STATE_OFF)
 
     assert entity.hvac_action == HVACAction.HEATING
 
@@ -789,8 +812,7 @@ async def test_update_central_boiler_state_multiple(
     switch3.async_write_ha_state()
 
     await send_temperature_change_event(entity, 20, now + timedelta(minutes=10))
-    # Wait for state event propagation
-    await asyncio.sleep(0.5)
+    await wait_for_boiler(2, STATE_ON, total_power=750)
 
     assert entity.hvac_action == HVACAction.HEATING
     # Circular offsets: cycle=300s, 4 underlyings, step=75s
@@ -1371,7 +1393,6 @@ async def test_update_central_boiler_state_simple_climate_valve_regulation(
             CONF_TPI_COEF_INT: 0.3,
             CONF_TPI_COEF_EXT: 0.1,
             CONF_PROP_FUNCTION: PROPORTIONAL_FUNCTION_TPI,
-            CONF_AUTO_FAN_MODE: CONF_AUTO_FAN_HIGH,
             CONF_AUTO_REGULATION_USE_DEVICE_TEMP: False,
             CONF_MINIMAL_ACTIVATION_DELAY: 30,
             CONF_MINIMAL_DEACTIVATION_DELAY: 0,
@@ -1567,6 +1588,67 @@ async def test_bug_339(
     assert api.central_boiler_manager.is_nb_active_active_for_boiler_exceeded is True
 
     entity.remove_thermostat()
+
+
+async def test_central_boiler_restarts_activation_delay_after_demand_drops(hass: HomeAssistant):
+    """A new heating demand must wait for the full activation delay."""
+    manager = _build_template_boiler_manager(hass, "switch.boiler/switch.turn_on", "switch.boiler/switch.turn_off")
+    manager._activation_delay_sec = 60
+    manager._is_on = False
+    manager.call_service = AsyncMock()
+    first_timer = MagicMock()
+    second_timer = MagicMock()
+
+    with (
+        patch.object(type(manager), "is_nb_active_active_for_boiler_exceeded", new_callable=PropertyMock) as demand,
+        patch.object(type(manager), "is_total_power_active_for_boiler_exceeded", new_callable=PropertyMock, return_value=False),
+        patch("custom_components.versatile_thermostat.feature_central_boiler_manager.async_call_later", side_effect=[first_timer, second_timer]) as schedule,
+    ):
+        demand.return_value = True
+        await manager.calculate_central_boiler_state(None)
+        assert manager._call_later_handle is first_timer
+
+        demand.return_value = False
+        await manager.calculate_central_boiler_state(None)
+        first_timer.assert_called_once_with()
+        assert manager._call_later_handle is None
+
+        demand.return_value = True
+        await manager.calculate_central_boiler_state(None)
+        assert schedule.call_count == 2
+        assert manager._call_later_handle is second_timer
+        manager.call_service.assert_not_called()
+
+
+async def test_central_boiler_remembers_when_it_was_on(hass: HomeAssistant, freezer):
+    """The periods when the boiler was on can be checked after it turned off and on again"""
+    manager = _build_template_boiler_manager(hass, "switch.boiler/switch.turn_on", "switch.boiler/switch.turn_off")
+    manager._is_on = False
+    manager.call_service = AsyncMock()
+    day = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    async def set_demand(demand: PropertyMock, at: timedelta, active: bool) -> None:
+        freezer.move_to(day + at)
+        demand.return_value = active
+        await manager.calculate_central_boiler_state(None)
+
+    with (
+        patch.object(type(manager), "is_nb_active_active_for_boiler_exceeded", new_callable=PropertyMock) as demand,
+        patch.object(type(manager), "is_total_power_active_for_boiler_exceeded", new_callable=PropertyMock, return_value=False),
+    ):
+        await set_demand(demand, timedelta(hours=9, minutes=52), True)
+        await set_demand(demand, timedelta(hours=10, minutes=39), False)
+        await set_demand(demand, timedelta(hours=10, minutes=52), True)
+
+        assert manager.was_on_between(day + timedelta(hours=9, minutes=49), day + timedelta(hours=10, minutes=11))
+        assert not manager.was_on_between(day + timedelta(hours=10, minutes=40), day + timedelta(hours=10, minutes=50))
+        assert manager.was_on_between(day + timedelta(hours=11), day + timedelta(hours=11, minutes=10))
+        assert not manager.was_on_between(day + timedelta(hours=9), day + timedelta(hours=9, minutes=50))
+
+        # The periods are forgotten after a day
+        await set_demand(demand, timedelta(days=2), False)
+        assert not manager.was_on_between(day + timedelta(hours=9, minutes=49), day + timedelta(hours=10, minutes=11))
+        assert manager.was_on_between(day + timedelta(days=1, hours=23), day + timedelta(days=2))
 
 
 async def test_central_boiler_cancel_delayed_activation(hass: HomeAssistant):

@@ -6,7 +6,7 @@ Paths without a folder are in `custom_components/versatile_thermostat/`. `path::
 
 ```
 Entity
-  VersatileThermostatBaseEntity (base_entity.py)  -> sensors, binary sensors, switches, auto start/stop select
+  VersatileThermostatBaseEntity (base_entity.py)  -> sensors, binary sensors
 ClimateEntity + RestoreEntity
   BaseThermostat (base_thermostat.py, Generic[T] = underlying class)
     ThermostatOverClimate (thermostat_climate.py)            T = UnderlyingClimate
@@ -23,7 +23,7 @@ BaseFeatureManager (base_manager.py) -> feature_*_manager.py
 | `thermostat_prop.py::ThermostatProp`                      | Holds `_algo_handler` (`TPIHandler` or a plugin handler built by `_init_algorithm_handler`), `on_percent` (safety override, `max_on_percent` clamp), `recalculate`, `_bind_scheduler`                            |
 | `thermostat_switch.py::ThermostatOverSwitch`              | Builds one `UnderlyingSwitch` per entity and one `CycleScheduler`; periodic control timer; energy counter                                                                                                        |
 | `thermostat_valve.py::ThermostatOverValve`                | Builds `UnderlyingValve` list and scheduler; valve opening filters; SLEEP mode (valve fully open); deferred recalculation                                                                                        |
-| `thermostat_climate.py::ThermostatOverClimate`            | Setpoint regulation (`_send_regulated_temperature`, `pi_algorithm.py::PITemperatureRegulator`), fan/swing, tracking of device-side changes (`underlying_changed`), device temperature sync, core auto start/stop |
+| `thermostat_climate.py::ThermostatOverClimate`            | Setpoint regulation (`_send_regulated_temperature`, `pi_algorithm.py::PITemperatureRegulator`), fan/swing, tracking of device-side changes (`underlying_changed`), device temperature sync |
 | `thermostat_climate_valve.py::ThermostatOverClimateValve` | Climate + proportional valve regulation: `_underlyings` are the climates, `_underlyings_valve_regulation` (`UnderlyingValveRegulation`) are what the scheduler drives                                            |
 | `valve_command.py::ValveCommandMixin`                     | `apply_valve_command_percent`: percent rounding, delta-percent and period filters, shared by both valve thermostats                                                                                              |
 | `base_entity.py::VersatileThermostatBaseEntity`           | Finds its climate by `device_info` (retry each second), listens to the climate state, `my_climate_is_initialized` hook                                                                                           |
@@ -33,7 +33,7 @@ BaseFeatureManager (base_manager.py) -> feature_*_manager.py
 
 ## Feature managers (`feature_*_manager.py`, plus `inhibition_manager.py`)
 
-Created in `BaseThermostat.__init__` and registered with `register_manager` (list `_managers`), except auto start/stop (created in `ThermostatOverClimate.post_init`) and the two central ones. Lifecycle calls: `post_init(entry_infos)` in `BaseThermostat.post_init`; `start_listening` in `async_startup`; `restore_state` in `get_my_previous_state`; `refresh_state` in `init_underlyings_completed` and on events; `stop_listening` in `remove_thermostat`; `add_custom_attributes` (optional, read by `getattr`) in `update_custom_attributes`.
+Created in `BaseThermostat.__init__` and registered with `register_manager` (list `_managers`), except the two central ones. Lifecycle calls: `post_init(entry_infos)` in `BaseThermostat.post_init`; `start_listening` in `async_startup`; `restore_state` in `get_my_previous_state`; `refresh_state` in `init_underlyings_completed` and on events; `stop_listening` in `remove_thermostat`; `add_custom_attributes` (optional, read by `getattr`) in `update_custom_attributes`.
 
 | File                                           | Class                                       | Role                                                                                                                           |
 | ---------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
@@ -45,15 +45,13 @@ Created in `BaseThermostat.__init__` and registered with `register_manager` (lis
 | `feature_lock_manager.py`                      | `FeatureLockManager`                        | Lock by code for users and/or automations; `check_is_locked` used by `BaseThermostat.check_lock`                               |
 | `feature_timed_preset_manager.py`              | `FeatureTimedPresetManager`                 | Timed preset and manual override with expiry timer, resume of the interrupted preset                                           |
 | `external_manager.py`                          | `ExternalManager`                           | External manager collection and isolated optional-hook dispatch                                                                |
-| `feature_heating_failure_detection_manager.py` | `FeatureHeatingFailureDetectionManager`     | Heating/cooling failure from on percent vs temperature trend; stuck valve analysis                                             |
 | `feature_repair_incorrect_state_manager.py`    | `FeatureRepairIncorrectStateManager`        | `check_and_repair` each cycle: re-sends the desired command when an underlying differs; bounded attempts                       |
 | `feature_humidity_manager.py`                  | `FeatureHumidityManager`                    | Optional humidity sensor resolution (`humidity.py`), exposed as `current_humidity`                                             |
-| `feature_auto_start_stop_manager.py`           | `FeatureAutoStartStopManager`               | Auto stop/start of a climate (`auto_start_stop_algorithm.py`); `set_inert` when a plugin owns the feature                      |
 | `feature_central_power_manager.py`             | `FeatureCentralPowerManager`                | Central power/max power sensors, shedding (`calculate_shedding`), sorted by temperature gap                                    |
 | `feature_central_boiler_manager.py`            | `FeatureCentralBoilerManager`               | Counts active VTherms/power, activates/deactivates a boiler by service call, keep-alive                                        |
 | `inhibition_manager.py`                        | `InhibitionManager` (not a feature manager) | Command gate towards underlyings for plugin inhibition; owned as `BaseThermostat._inhibition`                                  |
 
-Central managers are owned by `vtherm_central_api.py::VersatileThermostatAPI` (not by a thermostat). External (plugin) managers are built in `BaseThermostat._load_external_feature_managers` from the `vtherm_api` factory registry; they go into `_managers` and `_external_managers`. Lookups by stable name use `get_feature_manager`: it returns the plugin manager built by the factory of that name, or a core manager whose `name` equals the key; core managers are named after the VTherm, so in practice only plugin managers match. `CONF_AUTO_START_STOP_STABLE_NAME` and `"heating_failure_detection"` have a core legacy manager that is refreshed directly (per cycle for heating failure), never found by that lookup; the TPI handler therefore sees heating failure only through the plugin.
+Central managers are owned by `vtherm_central_api.py::VersatileThermostatAPI` (not by a thermostat). External (plugin) managers are built in `BaseThermostat._load_external_feature_managers` from the `vtherm_api` factory registry; they go into `_managers` and `_external_managers`. Lookups by stable name use `get_feature_manager`: it returns the plugin manager built by the factory of that name, or a core manager whose `stable_name` equals the key. The `"heating_failure_detection"` slot is provided by an external plugin.
 
 ## Underlyings (`underlyings.py`, `underlying_state_manager.py`)
 
@@ -83,7 +81,8 @@ Generic plugin runtime: `external_demand.py` owns demand admission, manual appli
 
 - Built by `TPIHandler` (`prop_handler_tpi.py`) as `AutoTpiManager`; the handler registers its `on_cycle_started` / `on_cycle_completed` on the `CycleScheduler` (`register_cycle_start_callback`, `register_cycle_end_callback`).
 - Load: `TPIHandler.async_added_to_hass` calls `AutoTpiManager.async_load_data` (persistence is a HA `Store`, saved by `async_save_data`, also on shutdown); learned coefficients are applied only while `learning_active`. Disabling the feature in the configuration stops learning at startup.
-- Per control cycle: `TPIHandler.control_heating` feeds `AutoTpiManager.update` (temperatures, mode, overpowering, central boiler off, `is_heating_failure`), then `calculate`; while learning, the returned coefficients go to `TpiAlgorithm.update_parameters`.
+- Per control cycle: `TPIHandler.control_heating` feeds `AutoTpiManager.update` (temperatures, mode, overpowering, `is_heating_failure`), then `calculate`; while learning, the returned coefficients go to `TpiAlgorithm.update_parameters`.
+- Central boiler: at the end of a cycle, `AutoTpiManager` asks `TPIHandler._central_boiler_ran` whether the boiler ran during the ON phase (`FeatureCentralBoilerManager.was_on_between`, on periods kept one day); the boiler state at the cycle end says nothing, the VTherm being in its OFF phase.
 - Learning runs at the end of a scheduler cycle: `on_cycle_completed` calls `_perform_learning` when `_should_learn`, else `_learn_kext_continuous` when the continuous Kext option (`CONF_AUTO_TPI_CONTINUOUS_KEXT`) is on and `_should_learn_continuous_kext`.
 - Kext session learning (`_learn_outdoor`) is a weighted average where the Kext of the session start counts for `KEXT_START_WEIGHT` samples; `coeff_outdoor_autolearn` counts real samples only (end of session, continuous Kext bootstrap). Kint (`_learn_kint_from_window`) is the weighted geometric mean of the window estimates (bounded by `KINT_ESTIMATE_MAX_RATIO`), the starting Kint counting for `KINT_START_WEIGHT` windows. A setpoint reached with no window learned since the change (`_track_setpoint_approach`, after `_process_kint_window`) feeds the estimate (mean power - Kext loss share) / (rate x T_cl) into the same average when it is lower than Kint (`_learn_kint_from_approach`, `_average_kint`): the way down when a Kint too high keeps the power high until the room is within `KINT_MIN_GAP`.
 - Written coefficients: `async_update_learning_data` writes them to the config entry without reload (`async_update_entry_without_reload`), calls the handler callback `_apply_written_coefficients` so the regulation uses them at once, and makes them the manager's configured reference (`_default_coef_int` / `_default_coef_ext`, start point of a reset session and reference outside sessions).
@@ -100,17 +99,17 @@ Generic plugin runtime: `external_demand.py` owns demand admission, manual appli
 ## Central config, API, platforms
 
 - `vtherm_central_api.py::VersatileThermostatAPI(VThermAPI)`: singleton in `hass.data[DOMAIN]`; `find_central_configuration`, registry of preset `Number` entities, central mode select, `init_vtherm_links`, `notify_central_mode_change`, `skip_reload_on_config_update`, global YAML params (`CONF_AUTO_REGULATION_EXPERT`, `CONF_SHORT_EMA_PARAMS`, `CONF_SAFETY_MODE`, `CONF_MAX_ON_PERCENT`).
-- `__init__.py`: `async_setup`, `async_setup_entry`, `update_listener`, `async_unload_entry`, `async_migrate_entry`, `reload_all_vtherm`, auto start/stop delegation migration.
-- `PLATFORMS` (`const.py`), in order: climate, sensor, number, binary_sensor, switch, select. Each `async_setup_entry` branches on `CONF_THERMOSTAT_TYPE` (central config entry creates only central entities).
-- `climate.py`: builds the thermostat, registers entity services. `sensor.py`: per-VTherm diagnostics sensors (last temps, slope, EMA, energy, mean power, on percent/time, valve percent, regulated temp, Auto TPI) and central boiler sensors. `binary_sensor.py`: safety, window, bypass, motion, presence, overpowering, heating failure, central boiler. `number.py`: `TemperatureNumber` (per-VTherm preset temperatures), `CentralConfigTemperatureNumber`, boiler thresholds. `select.py`: `CentralModeSelect`, `AutoStartStopStopModeSelect`. `switch.py`: `AutoStartStopEnable`.
+- `__init__.py`: `async_setup`, `async_setup_entry`, `update_listener`, `async_unload_entry`, `async_migrate_entry`, `reload_all_vtherm`.
+- `PLATFORMS` (`const.py`), in order: climate, sensor, number, binary_sensor, select. Each `async_setup_entry` branches on `CONF_THERMOSTAT_TYPE` (central config entry creates only central entities).
+- `climate.py`: builds the thermostat, registers entity services. `sensor.py`: per-VTherm diagnostics sensors (last temps, slope, EMA, energy, mean power, on percent/time, valve percent, regulated temp, Auto TPI) and central boiler sensors. `binary_sensor.py`: safety, window, bypass, motion, presence, overpowering, central boiler. `number.py`: `TemperatureNumber` (per-VTherm preset temperatures), `CentralConfigTemperatureNumber`, boiler thresholds. `select.py`: `CentralModeSelect`.
 
 ## `llm/` package
 
-HA LLM tool provider: `llm/__init__.py::async_get_tools` returns `LLMTools` for the Assist API when VTherm entities are exposed (discovery by the HA llm integration: unverified). Tools: list, status, diagnose, history, logs, plugins, set temperature/preset/hvac mode, TPI check/analyze/set. `llm/diagnostics.py` (logs, plugins), `llm/central_configuration.py` (central config snapshot), `llm/diagnostic_time.py` (timestamps). Reads state attributes and the recorder; calls HA services; no import of thermostat classes.
+HA LLM tool provider: `llm/__init__.py::async_get_tools` returns `LLMTools` for the Assist API when VTherm entities are exposed and `llm/exposure.py::should_expose_tools` allows the context. Home Assistant discovers the platform and combines its tools and prompt with the other Assist contributions. Tools: list, status, diagnose, history, logs, plugins, set temperature/preset/hvac mode, TPI check/analyze/set. `llm/diagnostics.py` (logs, plugins), `llm/central_configuration.py` (central config snapshot), `llm/diagnostic_time.py` (timestamps). Reads state attributes and the recorder; calls HA services; no import of thermostat classes.
 
 ## Configuration
 
-`config_flow.py` (flow, options flow, menu, validation), `config_schema.py` (`STEP_*` schemas), `const.py` (`CONF_*`, `CONFIG_VERSION`, events helper `send_vtherm_event`, error classes, `overrides` decorator). `commons.py` (`write_event_log`, `round_to_nearest`, `check_and_extract_service_configuration`). Details: `config-flow.md`.
+`config_flow.py` (flow, options flow, menu, validation), `config_schema.py` (`STEP_*` schemas), `const.py` (`CONF_*`, `CONFIG_VERSION`, events helper `send_vtherm_event`, error classes, `overrides` decorator). `commons.py` (`write_event_log`, `round_to_nearest`, `check_and_extract_service_configuration`, `read_device_model`). Details: `config-flow.md`.
 
 ## Consumption of the `vtherm_api` package (separate repository)
 
@@ -168,7 +167,6 @@ Read by symbol (`grep -n "def "`) then by range.
 | `tpi_identification.py`                        | ~700          |
 | `thermostat_climate_valve.py`                  | ~600          |
 | `feature_central_boiler_manager.py`            | ~600          |
-| `feature_heating_failure_detection_manager.py` | ~600          |
 | `number.py`                                    | ~600          |
 | `config_schema.py`                             | ~600          |
 | `prop_handler_tpi.py`                          | ~600          |

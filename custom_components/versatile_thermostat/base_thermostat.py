@@ -56,7 +56,7 @@ from homeassistant.const import (
 )
 
 from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
-from .commons import write_event_log
+from .commons import write_event_log, sanitize_temperature_step
 from .commons_type import ConfigData
 
 from .config_schema import *  # pylint: disable=wildcard-import, unused-wildcard-import
@@ -75,10 +75,8 @@ from .feature_power_manager import FeaturePowerManager
 from .feature_motion_manager import FeatureMotionManager
 from .feature_window_manager import FeatureWindowManager
 from .feature_safety_manager import FeatureSafetyManager
-from .feature_auto_start_stop_manager import FeatureAutoStartStopManager
 from .feature_lock_manager import FeatureLockManager
 from .feature_timed_preset_manager import FeatureTimedPresetManager
-from .feature_heating_failure_detection_manager import FeatureHeatingFailureDetectionManager
 from .feature_repair_incorrect_state_manager import FeatureRepairIncorrectStateManager
 from .feature_humidity_manager import FeatureHumidityManager
 from .inhibition_manager import InhibitionManager, ATTR_INHIBITION
@@ -106,7 +104,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         .union(FeatureSafetyManager.unrecorded_attributes)
         .union(FeatureLockManager.unrecorded_attributes)
         .union(FeatureTimedPresetManager.unrecorded_attributes)
-        .union(FeatureHeatingFailureDetectionManager.unrecorded_attributes)
+        .union(frozenset({"is_heating_failure_detection_configured", "heating_failure_detection_manager"}))
         .union(FeatureRepairIncorrectStateManager.unrecorded_attributes)
         .union(FeatureHumidityManager.unrecorded_attributes)
     )
@@ -126,8 +124,6 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
 
         super().__init__()
 
-        # To remove some silly warning event if code is fixed
-        self._enable_turn_on_off_backwards_compatibility = False
         self._is_removed = False
         self._is_startup_done = False
 
@@ -231,11 +227,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self._motion_manager: FeatureMotionManager = FeatureMotionManager(self, hass)
         self._window_manager: FeatureWindowManager = FeatureWindowManager(self, hass)
         self._safety_manager: FeatureSafetyManager = FeatureSafetyManager(self, hass)
-        # Auto start/stop is only for over_climate
-        self._auto_start_stop_manager: FeatureAutoStartStopManager | None = None
         self._lock_manager: FeatureLockManager = FeatureLockManager(self, hass)
         self._timed_preset_manager: FeatureTimedPresetManager = FeatureTimedPresetManager(self, hass)
-        self._heating_failure_detection_manager: FeatureHeatingFailureDetectionManager = FeatureHeatingFailureDetectionManager(self, hass)
         self._repair_incorrect_state_manager: FeatureRepairIncorrectStateManager = FeatureRepairIncorrectStateManager(self, hass)
         self._humidity_manager: FeatureHumidityManager = FeatureHumidityManager(self, hass)
 
@@ -246,7 +239,6 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self.register_manager(self._safety_manager)
         self.register_manager(self._lock_manager)
         self.register_manager(self._timed_preset_manager)
-        self.register_manager(self._heating_failure_detection_manager)
         self.register_manager(self._repair_incorrect_state_manager)
         self.register_manager(self._humidity_manager)
 
@@ -289,11 +281,6 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         managers = self._external_managers.load_feature_managers(self._entry_infos)
         for manager in managers:
             self.register_manager(manager)
-        # An external auto-start/stop manager owns the feature: the core one becomes a no-op
-        if self._external_managers.has_manager(CONF_AUTO_START_STOP_STABLE_NAME) and self._auto_start_stop_manager is not None:
-            if not getattr(self._auto_start_stop_manager, "_is_inert", False):
-                _LOGGER.debug("%s - Core auto-start/stop manager set inert because an external manager '%s' was attached", self, CONF_AUTO_START_STOP_STABLE_NAME)
-            self._auto_start_stop_manager.set_inert(True)
         return managers
 
     async def async_start_new_external_managers(self) -> None:
@@ -394,6 +381,10 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self._attr_max_temp = float(entry_infos.get(CONF_TEMP_MAX, 0.0))
         self._attr_min_temp = float(entry_infos.get(CONF_TEMP_MIN, 0.0))
         if (step := entry_infos.get(CONF_STEP_TEMPERATURE)) is not None:
+            # A stored step of 0 (accepted by past versions) makes the frontend
+            # compute NaN when it rounds a value, so it is clamped back to a
+            # usable step instead of being exposed as is.
+            step = sanitize_temperature_step(step)
             self._attr_target_temperature_step = step
             if self._unit == UnitOfTemperature.FAHRENHEIT:
                 if step % 1 == 0:
@@ -478,6 +469,19 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
             self,
             self.unique_id,
         )
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Let Home Assistant change the entity_id in place.
+
+        The thermostat listens only to other entities. The central boiler sensors
+        listen to the entity_id of each thermostat they count: they listen again to
+        the current entity_ids.
+        """
+        super().async_entity_id_changed(old_entity_id)
+        if self.is_used_by_central_boiler:
+            api = VersatileThermostatAPI.get_vtherm_api(self.hass)
+            self.hass.async_create_task(api.central_boiler_manager.reload_central_boiler_binary_listener())
 
     async def async_added_to_hass(self):
         """Run when entity about to be added."""
@@ -1042,8 +1046,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         return self._ac_mode
 
     @property
-    def temperature_unit(self) -> str:
-        """Return the unit of measurement."""
+    def native_temperature_unit(self) -> str:
+        """Return the unit of measurement of the native temperatures."""
         return self._unit
 
     @property
@@ -1112,9 +1116,19 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         return self._is_used_by_central_boiler
 
     @property
-    def target_temperature(self) -> float | None:
-        """Return the temperature we try to reach."""
+    def native_target_temperature(self) -> float | None:
+        """Return the temperature we try to reach, in the native unit."""
         return self._state_manager.current_state.target_temperature
+
+    @property
+    def target_temperature(self) -> float | None:
+        """Return the temperature we try to reach.
+
+        VTherm public name, part of the plugin contract declared in vtherm_api:
+        plugins read it on the runtime. It is served by the native_* member so
+        that the entity never provides a name deprecated by Home Assistant.
+        """
+        return self.native_target_temperature
 
     @property
     def regulated_target_temperature(self) -> float | None:
@@ -1212,9 +1226,19 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         return len(self.device_actives)
 
     @property
-    def current_temperature(self) -> float | None:
-        """Return the sensor temperature."""
+    def native_current_temperature(self) -> float | None:
+        """Return the sensor temperature, in the native unit."""
         return self._cur_temp
+
+    @property
+    def current_temperature(self) -> float | None:
+        """Return the sensor temperature.
+
+        VTherm public name, part of the plugin contract declared in vtherm_api:
+        plugins read it on the runtime. It is served by the native_* member so
+        that the entity never provides a name deprecated by Home Assistant.
+        """
+        return self.native_current_temperature
 
     @property
     def current_outdoor_temperature(self) -> float | None:
@@ -1265,24 +1289,14 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         return self._safety_manager
 
     @property
-    def auto_start_stop_manager(self) -> FeatureAutoStartStopManager | None:
-        """The auto-start/stop decision owner.
+    def auto_start_stop_manager(self) -> Any | None:
+        """The external auto-start/stop decision owner, if a plugin is registered.
 
         Resolves to an external feature manager registered under the stable name
-        ``auto_start_stop`` (a plugin owning the feature) and falls back to the
-        core implementation. The state arbitration reads its detection flag and
-        stop mode through this property, so the effective decision always comes
-        from the actual owner.
+        ``auto_start_stop``. The state arbitration reads its detection flag and
+        stop mode through this property.
         """
-        external = self.get_feature_manager(CONF_AUTO_START_STOP_STABLE_NAME)
-        if external is not None:
-            return external
-        return self._auto_start_stop_manager
-
-    @property
-    def is_auto_start_stop_delegated(self) -> bool:
-        """True when an external manager owns the auto-start/stop decision."""
-        return self.auto_start_stop_manager is not None and self.auto_start_stop_manager is not self._auto_start_stop_manager
+        return self.get_feature_manager(CONF_AUTO_START_STOP_STABLE_NAME)
 
     @property
     def lock_manager(self) -> FeatureLockManager | None:
@@ -1293,11 +1307,6 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     def timed_preset_manager(self) -> FeatureTimedPresetManager:
         """Get the timed preset manager"""
         return self._timed_preset_manager
-
-    @property
-    def heating_failure_detection_manager(self) -> FeatureHeatingFailureDetectionManager:
-        """Get the heating failure detection manager"""
-        return self._heating_failure_detection_manager
 
     @property
     def repair_incorrect_state_manager(self) -> FeatureRepairIncorrectStateManager:
@@ -1939,16 +1948,14 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                     if self.preset_mode not in HIDDEN_PRESETS:
                         self._attr_preset_mode = self.preset_mode
                     # Reset auto_start_stop switch delay to allow immediate restart when preset changes
-                    if self.auto_start_stop_manager:
-                        self.auto_start_stop_manager.reset_switch_delay()
+                    self._reset_auto_start_stop_switch_delay()
 
                 # Apply temperature
                 if self._state_manager.current_state.is_target_temperature_changed:
                     _LOGGER.info("%s - Applying new target temperature: %s", self, self.target_temperature)
-                    self._attr_target_temperature = self.target_temperature
+                    self._attr_native_target_temperature = self._state_manager.current_state.target_temperature
                     # Reset auto_start_stop switch delay to allow immediate restart when target temp changes
-                    if self.auto_start_stop_manager:
-                        self.auto_start_stop_manager.reset_switch_delay()
+                    self._reset_auto_start_stop_switch_delay()
 
                 # Apply hvac_mode
                 if self._state_manager.current_state.is_hvac_mode_changed:
@@ -1971,7 +1978,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                         await self.power_manager.set_overpowering(False)
 
                 if changed:
-                    transition_force = self._state_manager.current_state.is_hvac_mode_changed and self.is_over_climate and self.have_valve_regulation
+                    transition_force = self._state_manager.current_state.is_hvac_mode_changed and (self.is_over_valve or (self.is_over_climate and self.have_valve_regulation))
                     force = force or transition_force
                     self.recalculate(force=force)
                     self.reset_last_change_time_from_vtherm()
@@ -2046,11 +2053,6 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                     manager.name,
                     exc,
                 )
-
-        # Preserve the legacy manager until existing entries have migrated, but
-        # let an external manager with the same stable name take precedence.
-        if not self._external_managers.has_manager(HEATING_FAILURE_DETECTION_STABLE_NAME):
-            await self._heating_failure_detection_manager.refresh_state()
 
         # Check and repair state discrepancies
         await self._repair_incorrect_state_manager.check_and_repair()
@@ -2332,7 +2334,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
                 "is_controlled_by_central_mode": self.is_controlled_by_central_mode,
                 "target_temperature_step": self.target_temperature_step,
                 "timezone": str(self._current_tz),
-                "temperature_unit": self.temperature_unit,
+                "temperature_unit": self.native_temperature_unit,
                 "is_used_by_central_boiler": self.is_used_by_central_boiler,
                 "max_on_percent": self._max_on_percent,
                 "have_valve_regulation": self.have_valve_regulation,
@@ -2405,6 +2407,19 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     ## Device changes events
     ##
 
+    def _reset_auto_start_stop_switch_delay(self) -> None:
+        """Reset the external auto-start/stop manager switch delay when available."""
+        reset_delay = getattr(self.auto_start_stop_manager, "reset_switch_delay", None)
+        if callable(reset_delay):
+            reset_delay()
+
+    async def _async_refresh_auto_start_stop(self) -> bool:
+        """Refresh the external auto-start/stop manager when it provides that hook."""
+        refresh_and_update = getattr(self.auto_start_stop_manager, "refresh_and_update_if_changed", None)
+        if callable(refresh_and_update):
+            return bool(await refresh_and_update())
+        return False
+
     @callback
     async def _async_temperature_changed(self, event: Event) -> callable:
         """Handle temperature of the temperature sensor changes.
@@ -2419,8 +2434,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self.recalculate()
 
         # Potentially it generates a safety event
-        if await self._safety_manager.refresh_and_update_if_changed() or (self.auto_start_stop_manager and await self.auto_start_stop_manager.refresh_and_update_if_changed()):
-            _LOGGER.info("%s - Change in safety alert or auto_start_stopis detected. Force update states", self)
+        if await self._safety_manager.refresh_and_update_if_changed() or await self._async_refresh_auto_start_stop():
+            _LOGGER.info("%s - Change in safety alert or auto_start_stop is detected. Force update states", self)
             return dearm_window_auto
 
         await self.async_control_heating(force=False)
@@ -2481,8 +2496,8 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
         self.recalculate()
 
         # Potentially it generates a safety event
-        if await self._safety_manager.refresh_and_update_if_changed() or (self.auto_start_stop_manager and await self.auto_start_stop_manager.refresh_and_update_if_changed()):
-            _LOGGER.info("%s - Change in safety alert or auto_start_stopis detected. Force update states", self)
+        if await self._safety_manager.refresh_and_update_if_changed() or await self._async_refresh_auto_start_stop():
+            _LOGGER.info("%s - Change in safety alert or auto_start_stop is detected. Force update states", self)
             return
 
         await self.async_control_heating(force=False)
@@ -2748,8 +2763,7 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
 
         handler = self._hass.data.get(DOMAIN, {}).get("log_handler")
         if handler is None:
-            _LOGGER.warning("%s - Log collector is not initialized", self._name)
-            return
+            raise HomeAssistantError(f"{self._name} - Log collector is not initialized: reload the integration to restore it")
 
         await async_export_logs(
             hass=self._hass,
@@ -2765,13 +2779,11 @@ class BaseThermostat(ClimateEntity, RestoreEntity, Generic[T]):
     ##
     ## For testing purpose
     ##
-    # @deprecated
     def _set_now(self, now: datetime):
         """Set the now timestamp. This is only for tests purpose
         This method should be replaced by the vthermAPI equivalent"""
         VersatileThermostatAPI.get_vtherm_api(self._hass)._set_now(now)  # pylint: disable=protected-access
 
-    # @deprecated
     @property
     def now(self) -> datetime:
         """Get now. The local datetime or the overloaded _set_now date

@@ -42,7 +42,7 @@ def test_resolve_valve_command_and_reject_plain_climate(over_valve):
         is_over_valve=over_valve,
         have_valve_regulation=True,
         is_initialized=True,
-        temperature_unit="°C",
+        native_temperature_unit="°C",
         cycle_min=5,
         proportional_function="tpi",
         auto_tpi_manager=None,
@@ -252,16 +252,24 @@ def test_hydronic_model_mismatch_never_certifies_a_pair(scenario):
         np.zeros(n * minutes, dtype=bool),
     )
     result = TPIIdentification(grid, minutes).analyze()
-    if result["status"] == "error":
+
+    # The ideal linear case must identify the physical coefficients, however
+    # uncertain the estimate is presented.
+    if scenario == "linear":
+        assert result["status"] != "error"
+        assert result["proposed"]["coef_ext"] == pytest.approx(h / power)
+        assert result["proposed"]["coef_int"] == pytest.approx(
+            (a - math.exp(-dt / 6)) / (power / h * (1 - a))
+        )
+
+    # A stuck valve delivers no heat at all: there is nothing to identify.
+    if scenario == "stuck_valve":
+        assert result["status"] == "error"
         assert "proposed" not in result
-    else:
-        assert scenario != "stuck_valve"
-        assert result["recommendation_reliable"] is False
-        assert result["estimate_quality"] == "exploratory"
-        assert 0 <= result["proposed"]["coef_int"] <= 10
-        assert 0 <= result["proposed"]["coef_ext"] <= 1
-        if scenario == "linear":
-            assert result["proposed"]["coef_ext"] == pytest.approx(h / power)
-            assert result["proposed"]["coef_int"] == pytest.approx(
-                (a - math.exp(-dt / 6)) / (power / h * (1 - a))
-            )
+        return
+
+    assert result["status"] != "error"
+    assert result["recommendation_reliable"] is False
+    assert result["estimate_quality"] == "exploratory"
+    assert 0 <= result["proposed"]["coef_int"] <= 10
+    assert 0 <= result["proposed"]["coef_ext"] <= 1

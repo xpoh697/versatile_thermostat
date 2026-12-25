@@ -186,7 +186,6 @@ STEP_FEATURES_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         vol.Optional(CONF_USE_MOTION_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_POWER_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_PRESENCE_FEATURE, default=False): cv.boolean,
-        vol.Optional(CONF_USE_HEATING_FAILURE_DETECTION_FEATURE, default=False): cv.boolean,
     }
 )
 
@@ -196,7 +195,6 @@ STEP_CLIMATE_FEATURES_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         vol.Optional(CONF_USE_MOTION_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_POWER_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_PRESENCE_FEATURE, default=False): cv.boolean,
-        vol.Optional(CONF_USE_AUTO_START_STOP_FEATURE, default=False): cv.boolean,
     }
 )
 
@@ -206,7 +204,6 @@ STEP_CLIMATE_VALVE_FEATURES_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid
         vol.Optional(CONF_USE_MOTION_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_POWER_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_PRESENCE_FEATURE, default=False): cv.boolean,
-        vol.Optional(CONF_USE_HEATING_FAILURE_DETECTION_FEATURE, default=False): cv.boolean,
     }
 )
 
@@ -217,7 +214,6 @@ STEP_CENTRAL_FEATURES_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         vol.Optional(CONF_USE_POWER_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_PRESENCE_FEATURE, default=False): cv.boolean,
         vol.Optional(CONF_USE_CENTRAL_BOILER_FEATURE, default=False): cv.boolean,
-        vol.Optional(CONF_USE_HEATING_FAILURE_DETECTION_FEATURE, default=False): cv.boolean,
     }
 )
 
@@ -228,8 +224,11 @@ STEP_CENTRAL_MAIN_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         ),
         vol.Required(CONF_TEMP_MIN, default=7): vol.Coerce(float),
         vol.Required(CONF_TEMP_MAX, default=35): vol.Coerce(float),
-
-        vol.Required(CONF_STEP_TEMPERATURE, default=0.1): vol.Coerce(float),
+        # A null or negative step makes the frontend compute NaN values on the
+        # temperature entities, so the step must always be a positive number.
+        vol.Required(CONF_STEP_TEMPERATURE, default=DEFAULT_STEP_TEMPERATURE): vol.All(
+            vol.Coerce(float), vol.Range(min=DEFAULT_STEP_TEMPERATURE)
+        ),
         vol.Required(CONF_CYCLE_MIN, default="60"): selector.SelectSelector(
             selector.SelectSelectorConfig(
                 options=CYCLE_MIN_CHOICES,
@@ -247,8 +246,10 @@ STEP_CENTRAL_SPEC_MAIN_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         ),
         vol.Required(CONF_TEMP_MIN, default=7): vol.Coerce(float),
         vol.Required(CONF_TEMP_MAX, default=35): vol.Coerce(float),
-
-        vol.Required(CONF_STEP_TEMPERATURE, default=0.1): vol.Coerce(float),
+        # See STEP_CENTRAL_MAIN_DATA_SCHEMA: the step must stay strictly positive.
+        vol.Required(CONF_STEP_TEMPERATURE, default=DEFAULT_STEP_TEMPERATURE): vol.All(
+            vol.Coerce(float), vol.Range(min=DEFAULT_STEP_TEMPERATURE)
+        ),
     }
 )
 
@@ -286,32 +287,11 @@ STEP_THERMOSTAT_CLIMATE = vol.Schema(  # pylint: disable=invalid-name
         ),
         vol.Optional(CONF_AUTO_REGULATION_DTEMP, default=0.5): vol.Coerce(float),
         vol.Optional(CONF_AUTO_REGULATION_PERIOD_MIN, default=5): cv.positive_int,
-        vol.Optional(CONF_AUTO_FAN_MODE, default=CONF_AUTO_FAN_HIGH): selector.SelectSelector(
-            selector.SelectSelectorConfig(
-                options=CONF_AUTO_FAN_MODES,
-                translation_key="auto_fan_mode",
-                mode="dropdown",
-            )
-        ),
         vol.Optional(CONF_AUTO_REGULATION_USE_DEVICE_TEMP, default=False): cv.boolean,
     }
 )
 
 STEP_THERMOSTAT_VALVE = build_step_thermostat_valve_schema()  # pylint: disable=invalid-name
-
-STEP_AUTO_START_STOP = vol.Schema(  # pylint: disable=invalid-name
-    {
-        vol.Optional(
-            CONF_AUTO_START_STOP_LEVEL, default=AUTO_START_STOP_LEVEL_NONE
-        ): selector.SelectSelector(
-            selector.SelectSelectorConfig(
-                options=CONF_AUTO_START_STOP_LEVELS,
-                translation_key="auto_start_stop",
-                mode="dropdown",
-            )
-        ),
-    }
-)
 
 STEP_VALVE_REGULATION = build_step_valve_regulation_schema()  # pylint: disable=invalid-name
 
@@ -561,36 +541,6 @@ STEP_CENTRAL_LOCK_DATA_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
         vol.Optional(CONF_LOCK_USERS, default=True): cv.boolean,
         vol.Optional(CONF_LOCK_AUTOMATIONS, default=True): cv.boolean,
         vol.Optional(CONF_AUTO_RELOCK_SEC, default=30): vol.Coerce(int),
-    }
-)
-
-STEP_CENTRAL_HEATING_FAILURE_DETECTION_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
-    {
-        vol.Required(
-            CONF_HEATING_FAILURE_THRESHOLD,
-            default=DEFAULT_HEATING_FAILURE_THRESHOLD,
-        ): selector.NumberSelector(selector.NumberSelectorConfig(min=0.0, max=1.0, step=0.01, mode=selector.NumberSelectorMode.BOX)),
-        vol.Required(
-            CONF_COOLING_FAILURE_THRESHOLD,
-            default=DEFAULT_COOLING_FAILURE_THRESHOLD,
-        ): selector.NumberSelector(selector.NumberSelectorConfig(min=0.0, max=1.0, step=0.01, mode=selector.NumberSelectorMode.BOX)),
-        vol.Required(
-            CONF_HEATING_FAILURE_DETECTION_DELAY,
-            default=DEFAULT_HEATING_FAILURE_DETECTION_DELAY,
-        ): cv.positive_int,
-        vol.Required(
-            CONF_TEMPERATURE_CHANGE_TOLERANCE,
-            default=DEFAULT_TEMPERATURE_CHANGE_TOLERANCE,
-        ): selector.NumberSelector(selector.NumberSelectorConfig(min=0.0, max=5.0, step=0.1, mode=selector.NumberSelectorMode.BOX)),
-        vol.Optional(
-            CONF_FAILURE_DETECTION_ENABLE_TEMPLATE,
-        ): selector.TemplateSelector(),
-    }
-)
-
-STEP_HEATING_FAILURE_DETECTION_SCHEMA = vol.Schema(  # pylint: disable=invalid-name
-    {
-        vol.Required(CONF_USE_HEATING_FAILURE_DETECTION_CENTRAL_CONFIG, default=True): cv.boolean,
     }
 )
 

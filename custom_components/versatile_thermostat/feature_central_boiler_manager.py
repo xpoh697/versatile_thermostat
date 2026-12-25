@@ -1,9 +1,11 @@
 """This module manages the central boiler feature of the Versatile Thermostat integration."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.climate import DOMAIN as CLIMATE_DOMAIN
+from homeassistant.components.number import NumberEntity
+from homeassistant.components.sensor import SensorEntity
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import (
     HomeAssistant,
@@ -17,6 +19,7 @@ from homeassistant.helpers.event import (
     async_track_time_interval,
 )
 from homeassistant.helpers.template import Template
+from homeassistant.util import dt as dt_util
 
 from .base_manager import BaseFeatureManager
 from .commons import check_and_extract_service_configuration, write_event_log
@@ -25,6 +28,10 @@ from vtherm_api.log_collector import get_vtherm_logger
 
 
 _LOGGER = get_vtherm_logger(__name__)
+
+# How long the periods when the boiler was on are kept. Longer than the longest VTherm cycle,
+# so that a VTherm can tell at the end of a cycle whether the boiler ran while it was heating.
+ON_PERIODS_RETENTION = timedelta(days=1)
 
 
 class FeatureCentralBoilerManager(BaseFeatureManager):
@@ -37,14 +44,16 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         self._is_configured: bool = False
         self._is_ready: bool = False
         self._is_on: bool | None = None
+        # Periods when the boiler was on, as (start, end); end is None while the boiler is on
+        self._on_periods: list[tuple[datetime, datetime | None]] = []
         self._service_activate: dict | None = None
         self._service_deactivate: dict | None = None
 
         self._central_boiler_entity = None
-        self._nb_active_device_threshold_number_entity = None
-        self._total_power_active_threshold_number_entity = None
-        self._nb_active_device_number_entity = None
-        self._total_power_active_entity = None
+        self._nb_active_device_threshold_number_entity: NumberEntity | None = None
+        self._total_power_active_threshold_number_entity: NumberEntity | None = None
+        self._nb_active_device_number_entity: SensorEntity | None = None
+        self._total_power_active_entity: SensorEntity | None = None
         self._all_boiler_entities: list[Entity] = []
 
         self._activation_delay_sec: int = 0
@@ -236,7 +245,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             try:
                 await self.call_service(self._service_activate)
                 _LOGGER.info("%s - central boiler have been turned on after delay", self)
-                self._is_on = True
+                self._set_is_on(True)
                 self._activation_delay_elapsed = False
                 self._stop_waiting_for_boiler_command_entity()
                 if self._keep_alive_boiler_state_enabled:
@@ -269,6 +278,10 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
 
         if not active:
             self._activation_delay_elapsed = False
+            # A subsequent demand must start a fresh activation delay.
+            if self._call_later_handle:
+                self._call_later_handle()
+                self._call_later_handle = None
 
         if self._is_on == active:
             # Nothing to send anymore, even if a command was waiting for the boiler command entity
@@ -294,11 +307,6 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                     else:
                         await _activate_later(None)
                 else:
-                    # Cancel any pending activation
-                    if self._call_later_handle:
-                        self._call_later_handle()
-                        self._call_later_handle = None
-
                     if not self._is_boiler_command_entity_available(self._service_deactivate):
                         self._wait_for_boiler_command_entity(self._service_deactivate)
                         return
@@ -313,7 +321,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                     # call deactivation service
                     await self.call_service(self._service_deactivate)
                     _LOGGER.info("%s - central boiler have been turned off", self)
-                    self._is_on = active
+                    self._set_is_on(active)
                     self._stop_waiting_for_boiler_command_entity()
                     if self._keep_alive_boiler_state_enabled:
                         self._last_activated_service = self._service_deactivate
@@ -328,6 +336,23 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
                     self,
                     err,
                 )
+
+    def _set_is_on(self, is_on: bool) -> None:
+        """Set the boiler state and record when it was on"""
+        self._is_on = is_on
+        now = dt_util.now()
+        is_period_open = bool(self._on_periods) and self._on_periods[-1][1] is None
+        if is_on and not is_period_open:
+            self._on_periods.append((now, None))
+        elif not is_on and is_period_open:
+            self._on_periods[-1] = (self._on_periods[-1][0], now)
+        oldest_end = now - ON_PERIODS_RETENTION
+        self._on_periods = [period for period in self._on_periods if period[1] is None or period[1] >= oldest_end]
+
+    def was_on_between(self, start: datetime, end: datetime) -> bool:
+        """True if the boiler was on at some time between start and end.
+        Only the periods of the last ON_PERIODS_RETENTION are known."""
+        return any(on_start < end and (on_end is None or on_end > start) for on_start, on_end in self._on_periods)
 
     def _is_demand_known(self) -> bool:
         """True if the demand can be trusted: all VTherms have started and both sensors have been calculated"""
@@ -508,7 +533,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         return self._central_boiler_entity
 
     @property
-    def nb_active_device_for_boiler(self):
+    def nb_active_device_for_boiler(self) -> int | None:
         """Returns the number of active VTherm which have an
         influence on boiler"""
         if self._nb_active_device_number_entity is None:
@@ -517,7 +542,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             return self._nb_active_device_number_entity.native_value
 
     @property
-    def nb_active_device_for_boiler_threshold(self):
+    def nb_active_device_for_boiler_threshold(self) -> int | None:
         """Returns the number of active VTherm entity which have an
         influence on boiler"""
         if self._nb_active_device_threshold_number_entity is None:
@@ -525,7 +550,7 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
         return int(self._nb_active_device_threshold_number_entity.native_value)
 
     @property
-    def total_power_active_for_boiler(self):
+    def total_power_active_for_boiler(self) -> float | None:
         """Returns the total power of active VTherm which have an
         influence on boiler"""
         if self._total_power_active_entity is None:
@@ -534,12 +559,13 @@ class FeatureCentralBoilerManager(BaseFeatureManager):
             return self._total_power_active_entity.native_value
 
     @property
-    def total_power_active_for_boiler_threshold(self):
+    def total_power_active_for_boiler_threshold(self) -> float | None:
         """Returns the number of active VTherm entity which have an
         influence on boiler"""
         if self._total_power_active_threshold_number_entity is None:
             return None
-        return int(self._total_power_active_threshold_number_entity.native_value)
+        # The number entity accepts decimals (kW), so keep the fractional part
+        return float(self._total_power_active_threshold_number_entity.native_value)
 
     @property
     def is_nb_active_active_for_boiler_exceeded(self) -> bool:
