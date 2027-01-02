@@ -2,16 +2,16 @@
 
 - [Sterowanie kotłem głównym](#le-contrôle-dune-chaudière-centrale-controlling-a-central-boiler)
   - [Zasady](#principle)
+    - [Udział mocy w zapotrzebowaniu kotła](#udział-mocy-w-zapotrzebowaniu-kotła)
   - [Konfiguracja](#configuration)
     - [Jak znaleźć właściwą akcję?](#how-to-find-the-right-action)
+  - [Decyzja wtyczki](#decyzja-wtyczki)
   - [Zdarzenia](#events)
   - [Ostrzeżenie](#warning)
 
 Możesz sterować kotłem głównym. Jak długo możliwe jest jego załączanie lub wyłączanie z poziomu Home Assistanta, integracja `Versatile Thermostat` będzie w stanie kontrolować go bezpośrednio.
 
 ## Zasady
-
-<please update translation from English version>
 
 Podstawowa zasada działania jest następująca:
 1. Dodawana jest nowa encja typu `binary_sensor`, domyślnie nazwana `binary_sensor.central_configuration_central_boiler`.
@@ -27,15 +27,20 @@ Podstawowa zasada działania jest następująca:
 
 Kocioł główny zostanie uruchomiony, gdy zostanie osiągnięty lub przekroczony którykolwiek z dwóch progów: próg liczby aktywnych urządzeń podrzędnych **lub** próg żądanej mocy. Obowiązuje logiczne „LUB”. Ustawienie progu na zero wyłącza odpowiadające mu kryterium.
 
-> **Uwaga dotycząca progu liczby aktywnych urządzeń podrzędnych:** W przypadku termostatu _VTherm_ sterującego zaworami zliczany jest ich stan aktywności. Ustawienia zaworów, w szczególności próg otwarcia, decydują więc o tym, czy zawór zostanie uwzględniony.
+> **Uwaga dotycząca progu liczby aktywnych urządzeń podrzędnych:** W przypadku termostatów `over_climate`, również z bezpośrednim sterowaniem zaworami, zliczane są urządzenia z `devices_calling_for_boiler`, a nie z `device_actives`. Termostat klimatyczny sterowany nastawą musi zgłaszać działanie grzewcze lub chłodzące w obsługiwanym trybie. Przy bezpośrednim sterowaniu zaworami VTherm musi działać w trybie HEAT lub COOL, zapotrzebowanie musi być dodatnie, a aktywny zawór musi być sparowany z encją `climate`, która nie jest wyłączona; tryb uśpienia i rekalibracja wykluczają takie urządzenie. Pozostałe typy termostatów zachowują dotychczasowe zliczanie aktywnych urządzeń.
 
-> **Ostrzeżenie dotyczące progu mocy:** Jest on obliczany na podstawie mocy żądanej przez algorytm, niezależnie od stopnia otwarcia zaworów. Żądana moc może być niezerowa, mimo że skonfigurowane progi otwarcia powodują, iż zawory nie są uznawane za aktywne. Dlatego próg mocy nie jest zalecany dla termostatów _VTherm_ sterujących zaworami.
+> **Uwaga dotycząca progu mocy:** W przypadku `over_climate` do zapotrzebowania kotła dodawana jest pełna wartość `mean_cycle_power`, jeśli `devices_calling_for_boiler` nie jest puste; w przeciwnym razie wkład wynosi zero. Filtr nie zmienia wartości `mean_cycle_power` wyświetlanej przez termostat. Na przykład wyświetlane 300 W daje wkład 0 W, gdy żadne urządzenie nie zgłasza zapotrzebowania, i pełne 300 W, gdy zgłasza je co najmniej jedno urządzenie; moc nie jest dzielona między urządzenia. W pozostałych typach termostatów opartych na TPI żądana moc może być niezerowa, mimo że progi otwarcia nie pozwalają uznać zaworów za aktywne.
 
 Dzięki temu masz zawsze pod ręką informacje potrzebne do zarządzania i dostosowywania uruchamiania kotła.
 
 Wszystkie te encje są powiązane z konfiguracją centralną.
 
 ![Boiler Control Entities](images/entitites-central-boiler.png)
+
+### Udział mocy w zapotrzebowaniu kotła
+Sposób obliczania mocy zależy od typu _VTherm_:
+1. W termostatach opartych na TPI, z wyjątkiem `over_climate`, aktywna moc jest równa mocy skonfigurowanej dla urządzenia pomnożonej przez `on_percent` z algorytmu TPI. Zmienia się więc wraz z żądaną mocą grzewczą. Moc nie ma jednostki; należy używać tej samej jednostki we wszystkich termostatach _VTherm_.
+2. W przypadku `over_climate` wkład do zapotrzebowania kotła jest albo pełny, albo zerowy: odpowiada całej wartości `mean_cycle_power`, jeśli co najmniej jedno urządzenie podrzędne znajduje się na liście `devices_calling_for_boiler`; w przeciwnym razie wynosi zero. Filtr wpływa wyłącznie na wkład do sensora kotła, a nie na wartość `mean_cycle_power` wyświetlaną przez termostat.
 
 ## Konfiguracja
 Aby skonfigurować tę funkcję, użyj konfiguracji centralnej (patrz: [konfiguracja](#configuration)) i zaznacz pole `Dodaj kocioł główny`:
@@ -89,6 +94,18 @@ W trybie YAML:
 Konfiguracja akcji załączenia będzie wyglądać następująco: `climate.sonoff/climate.set_hvac_mode/hvac_mode:heat` (zwróć uwagę na usunięcie spacji w `hvac_mode:heat`).
 
 Zrób to samo dla akcji wyłączenia.
+
+## Decyzja wtyczki
+
+Wtyczka zbudowana na pakiecie [`vtherm_api`](https://github.com/jmcollin78/vtherm_api) może podejmować decyzję o kotle zamiast obu progów. Poza kotłem głównym skonfigurowanym jak wyżej, z jego akcją włączenia lub wyłączenia, w _VTherm_ nie trzeba niczego konfigurować: wtyczka rejestruje się sama i może to zrobić tylko jedna wtyczka. Dopóki jest zarejestrowana:
+
+1. przy każdej decyzji _VTherm_ pyta wtyczkę, czy kocioł ma grzać. Wtyczka odpowiada: włącz albo wyłącz, albo zostawia decyzję progom,
+2. _VTherm_ nadal wywołuje akcje włączenia i wyłączenia, stosuje opóźnienie włączenia i keep-alive, aktualizuje `binary_sensor.central_configuration_central_boiler` i wysyła opisane niżej [zdarzenia](#zdarzenia): zmienia się tylko to, kto decyduje,
+3. progi znów decydują, gdy tylko wtyczka zostawi im decyzję, zakończy się błędem albo zostanie usunięta. Wyłączenie nie ma opóźnienia, więc przeładowanie wtyczki może wyłączyć i ponownie włączyć kocioł,
+4. dopóki konfiguracja centralna nie jest załadowana (na przykład podczas jej przeładowania), wtyczka nie jest pytana, a kocioł zachowuje swój stan. Jeśli kocioł główny zostanie wyłączony w konfiguracji centralnej, kocioł pozostaje w tym stanie, a skonfigurowany keep-alive dalej ponawia jego ostatnie polecenie, dopóki kocioł główny nie zostanie ponownie włączony albo Home Assistant nie uruchomi się ponownie,
+5. w logach wiersz `NEW EVENT` zapowiadający włączenie lub wyłączenie zawiera tekst `decided by`, a po nim nazwę modułu i klasy decydenta wtyczki, gdy zastosowano odpowiedź wtyczki.
+
+_VTherm_ nie dodaje do decyzji wtyczki żadnej własnej reguły; na przykład nie sprawdza, czy jakiś grzejnik żąda ciepła. Ustaw progi na wartościach bezpiecznych same w sobie: przejmują sterowanie, gdy tylko wtyczka nie decyduje. Wtyczki są wymienione w [katalogu wtyczek](https://www.versatile-thermostat.org/en/plugins/) na stronie.
 
 ## Zdarzenia
 

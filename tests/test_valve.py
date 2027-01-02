@@ -8,12 +8,120 @@ from homeassistant.core import HomeAssistant, State
 from homeassistant.components.climate import HVACAction, HVACMode
 from homeassistant.components.number import SERVICE_SET_VALUE
 
-from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed, mock_restore_cache
 from vtherm_api.command_receipt import AppliedCommandReceipt, CommandAlteration, CommandReceiptKind
 
 from custom_components.versatile_thermostat.thermostat_valve import ThermostatOverValve
 
 from .commons import *  # pylint: disable=wildcard-import, unused-wildcard-import
+from .test_inhibition import VALVE, spy_services, valve_entry
+
+
+def _restore_valve_heat(hass: HomeAssistant) -> str:
+    """Restore the thermostat in HEAT before the number entities initialize."""
+    entity_id = "climate.theovervalvemockname"
+    restored = {"hvac_mode": "heat", "target_temperature": 20, "preset": "none"}
+    mock_restore_cache(hass, [State(entity_id, HVACMode.HEAT, {ATTR_CURRENT_STATE: restored, ATTR_REQUESTED_STATE: restored})])
+    return entity_id
+
+
+@pytest.mark.parametrize(
+    ("opening", "temperature", "expected_writes"),
+    [
+        pytest.param(100, 18, [], id="unchanged"),
+        pytest.param(50, 19, [48], id="map-demand-once"),
+        pytest.param(2, 21, [0], id="first-demand-zero"),
+    ],
+)
+async def test_over_valve_restored_heat(hass: HomeAssistant, fake_underlying_valve: MockNumber, opening: int, temperature: int, expected_writes: list[int]) -> None:
+    """Preserve the measured opening until the first room temperature establishes demand."""
+    entry = valve_entry(**{CONF_TPI_COEF_INT: 0.5, CONF_TPI_COEF_EXT: 0, CONF_OPENING_THRESHOLD_DEGREE: 3})
+    entity_id = _restore_valve_heat(hass)
+    fake_underlying_valve.set_native_value(opening)
+    await hass.async_block_till_done()
+
+    with spy_services([VALVE]) as spy:
+        entity = await create_thermostat(hass, entry, entity_id)
+        await hass.async_block_till_done()
+        assert entity.is_ready
+        assert entity.vtherm_hvac_mode == VThermHvacMode_HEAT
+        assert entity.on_percent is None
+        assert spy.calls == []
+
+        # A one-degree shortfall gives 50% demand, mapped to 48% by the 3% threshold.
+        hass.states.async_set(entry.data[CONF_TEMP_SENSOR], str(temperature))
+        await hass.async_block_till_done()
+        assert entity.on_percent is not None
+        assert spy.calls == [(NUMBER_DOMAIN, SERVICE_SET_VALUE, VALVE, {"value": value}) for value in expected_writes]
+
+        spy.reset()
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        replacement = search_entity(hass, entity_id, CLIMATE_DOMAIN)
+        assert replacement is not entity
+        assert replacement.is_ready
+        assert replacement.vtherm_hvac_mode == VThermHvacMode_HEAT
+        assert replacement.current_temperature == temperature
+        assert spy.calls == []
+        replacement.remove_thermostat()
+
+
+@pytest.mark.parametrize(("opening", "threshold", "expected_writes"), [(60, 0, []), (35, 0, [60]), (35, 20, [50])])
+async def test_valve_reports_after_demand(hass: HomeAssistant, opening: int, threshold: int, expected_writes: list[int]) -> None:
+    """A late valve report must allow the first cycle to apply the known demand once."""
+    entry = valve_entry(**{CONF_TPI_COEF_EXT: 0, CONF_OPENING_THRESHOLD_DEGREE: threshold})
+    entity = await create_thermostat(hass, entry, _restore_valve_heat(hass))
+    hass.states.async_set(entry.data[CONF_TEMP_SENSOR], "18")
+    await hass.async_block_till_done()
+    assert not entity.is_ready
+    assert entity.valve_demand_percent == 60
+
+    with spy_services([VALVE]) as spy:
+        await create_and_register_mock_number(hass, "mock_valve", "Valve", value=opening)
+        assert entity.is_ready
+        assert spy.calls == [(NUMBER_DOMAIN, SERVICE_SET_VALUE, VALVE, {"value": value}) for value in expected_writes]
+        entity.remove_thermostat()
+
+
+async def test_off_closes_valves_while_waiting_for_demand(hass: HomeAssistant, fake_underlying_valve: MockNumber) -> None:
+    """Track each opening separately and honor OFF even without a room temperature."""
+    valves = [VALVE, "number.second_valve"]
+    entry = valve_entry(**{CONF_UNDERLYING_LIST: valves, CONF_MAX_CLOSING_DEGREE: 60})
+    entity_id = _restore_valve_heat(hass)
+    fake_underlying_valve.set_native_value(80)
+    await hass.async_block_till_done()
+
+    with spy_services(valves) as spy:
+        entity = await create_thermostat(hass, entry, entity_id)
+        await hass.async_block_till_done()
+        assert not entity.is_ready
+        second = await create_and_register_mock_number(hass, "second_valve", "Second valve", value=70)
+        assert entity.is_ready
+        assert entity.extra_state_attributes["valve_command_by_valve"] == [80, 70]
+        assert spy.calls == []
+
+        await entity.async_set_hvac_mode(VThermHvacMode_OFF)
+        await hass.async_block_till_done()
+        assert fake_underlying_valve.native_value == second.native_value == 40
+        entity.remove_thermostat()
+
+
+async def test_initial_zero_does_not_delay_heating(hass: HomeAssistant, fake_underlying_valve: MockNumber) -> None:
+    """A first zero establishes demand without starting the regulation period."""
+    entry = valve_entry(**{CONF_AUTO_REGULATION_PERIOD_MIN: 30})
+    entity = await create_thermostat(hass, entry, "climate.theovervalvemockname")
+    await entity.async_set_temperature(temperature=20)
+    await entity.async_set_hvac_mode(VThermHvacMode_HEAT)
+    assert entity.valve_demand_percent is None
+
+    hass.states.async_set(entry.data[CONF_TEMP_SENSOR], "21")
+    await hass.async_block_till_done()
+    assert entity.valve_demand_percent == 0
+
+    hass.states.async_set(entry.data[CONF_TEMP_SENSOR], "16")
+    await hass.async_block_till_done()
+    assert fake_underlying_valve.native_value == 100
+    entity.remove_thermostat()
 
 
 @pytest.mark.parametrize("expected_lingering_timers", [True])
@@ -1034,5 +1142,66 @@ async def test_over_valve_incremente_energy(
     assert vtherm.total_energy == pytest.approx(10.0)
     await energy_sensor.async_my_climate_changed()
     assert energy_sensor.state == pytest.approx(10.0)
+
+    vtherm.remove_thermostat()
+
+@pytest.mark.parametrize("expected_lingering_timers", [True])
+async def test_over_valve_safety_power_and_energy(hass: HomeAssistant, skip_hass_states_is_state, fake_underlying_valve: MockNumber):  # pylint: disable=unused-argument
+    """In safety mode, the power percent, mean cycle power and energy follow the
+    safety default on_percent actually applied to the valve, not the calculated one."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="OverValveSafetyEnergy",
+        unique_id="overValveSafetyEnergy",
+        data={
+            CONF_NAME: "OverValveSafetyEnergy",
+            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_VALVE,
+            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
+            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
+            CONF_UNDERLYING_LIST: ["number.mock_valve"],
+            CONF_CYCLE_MIN: 5,
+            CONF_TEMP_MIN: 15,
+            CONF_TEMP_MAX: 30,
+            CONF_PROP_FUNCTION: PROPORTIONAL_FUNCTION_TPI,
+            CONF_TPI_COEF_INT: 0.5,
+            CONF_TPI_COEF_EXT: 0.0,
+            CONF_AUTO_REGULATION_DTEMP: 0,
+            CONF_AUTO_REGULATION_PERIOD_MIN: 0,
+            CONF_DEVICE_POWER: 120,
+            CONF_USE_WINDOW_FEATURE: False,
+            CONF_USE_MOTION_FEATURE: False,
+            CONF_USE_POWER_FEATURE: False,
+            CONF_USE_PRESENCE_FEATURE: False,
+            CONF_SAFETY_DELAY_MIN: 5,
+            CONF_SAFETY_MIN_ON_PERCENT: 0.3,
+            CONF_SAFETY_DEFAULT_ON_PERCENT: 0.1,
+            CONF_AC_MODE: False,
+        },
+    )
+    vtherm: ThermostatOverValve = await create_thermostat(hass, entry, "climate.overvalvesafetyenergy", temps=default_temperatures)
+    power_percent_sensor = search_entity(hass, "sensor.overvalvesafetyenergy_power_percent", "sensor")
+    assert power_percent_sensor is not None
+    now = datetime.now(tz=get_tz(hass))
+
+    await send_ext_temperature_change_event(vtherm, 10, now)
+    await vtherm.async_set_hvac_mode(VThermHvacMode_HEAT)
+    await vtherm.async_set_preset_mode(VThermPreset.COMFORT)  # target 19
+
+    # An outdated room temperature with a high demand starts the safety mode
+    await send_temperature_change_event(vtherm, 15, now - timedelta(minutes=6))
+    await wait_for_local_condition(lambda: vtherm.safety_state is STATE_ON)
+    await wait_for_local_condition(lambda: fake_underlying_valve.native_value == 10)
+
+    assert vtherm.proportional_algorithm.calculated_on_percent == 1.0
+    assert vtherm.on_percent == 0.1
+    assert vtherm.power_percent == 10
+    assert vtherm.power_manager.mean_cycle_power == pytest.approx(12.0)
+    await power_percent_sensor.async_my_climate_changed()
+    assert power_percent_sensor.state == pytest.approx(10.0)
+
+    # 12 W during a 5-minute cycle -> 1.0 Wh
+    vtherm._total_energy = 0  # pylint: disable=protected-access
+    vtherm.incremente_energy()
+    assert vtherm.total_energy == pytest.approx(1.0)
 
     vtherm.remove_thermostat()

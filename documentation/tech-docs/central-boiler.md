@@ -60,6 +60,7 @@ classDiagram
         -Dict~str, Any~ _last_activated_service
         -List~tuple~ _on_periods
         -bool _vtherms_starting
+        -CentralBoilerDecision _decision
         +post_init(entry_infos)
         +start_listening(force)
         +calculate_central_boiler_state(event)
@@ -77,6 +78,7 @@ classDiagram
         +is_ready bool
         +is_on bool
         +is_detected bool
+        +decision CentralBoilerDecision
     }
 
     class NbActiveDeviceForBoilerSensor {
@@ -172,6 +174,8 @@ The boiler is activated if either condition is met:
 - Number of active VTherm devices exceeds the threshold, OR
 - Total active power consumption exceeds the threshold
 
+When a decider plugin is registered through `vtherm_api` (`VThermAPI.register_central_boiler_decider`), its on / off answer replaces these two conditions; see [CentralBoilerDecision](#centralboilerdecision).
+
 **Key Methods:**
 - `post_init(entry_infos)`: Initializes the manager with configuration data, keeping `_is_on` across a reload
 - `start_listening(force)`: Starts monitoring entity state changes and arms the keep-alive timer
@@ -180,19 +184,32 @@ The boiler is activated if either condition is met:
 - `refresh_central_boiler_custom_attributes()`: Updates boiler entity attributes
 - `was_on_between(start, end)`: True when the boiler was on at some point in the interval, over the retained periods
 
+### CentralBoilerDecision
+
+`central_boiler_decision.py`. Owned by the manager (`FeatureCentralBoilerManager.decision`) and returned by `VersatileThermostatAPI._get_central_boiler_runtime()`: it is the central boiler as the `vtherm_api` facade reaches it (`InterfaceCentralBoilerRuntime`).
+
+- `decide()`: computes the threshold rule, asks the registered decider with a `CentralBoilerDecisionRequest` (`threshold_decision`, `is_on`) and returns its answer when it is a bool. Without a decider, with an answer `None`, an exception (logged as an error) or another value (logged as a warning), the threshold rule decides; the answer of a decider that removed its registration while answering is not applied either. Both decision points of the manager call it: `calculate_central_boiler_state` and the re-check of `_activate_later` at the end of the activation delay.
+- `request_decision()`: a decision requested by the decider (or by its registration or removal) is scheduled with `eager_start=False`, after the caller; it never runs inside another decision, whose non-blocking service call starts its handler at once. The `vtherm_api` facade has checked the event loop thread before calling it. A request made while the decider answers raises `RuntimeError`: that decision falls back to the thresholds, and no chain of decisions starts.
+- `central_configuration_changed(loaded)`: set by `post_init` (loaded) and by the unload of the central configuration entry (not loaded). While it is not loaded, the decider is not asked, requested decisions do nothing and `is_configured` is false for the facade; with a decider registered, `decide()` returns the state the core last applied (`None` while unknown), so a reload of the central configuration, or turning its boiler off, does not switch the boiler (a configured keep-alive still resends the last command). The manager's own state is not changed.
+- `log_suffix`: the event log message of an activation or a deactivation ends with `- decided by <module>.<class>` when the decider's answer was applied.
+
+Only `Exception` is caught around the decider, as for every plugin call of the core.
+
 ### BaseThermostat
 
 The base class for all thermostat instances that can control the central boiler.
 
 **Key Attributes Relevant to Boiler Control:**
 - `is_used_by_central_boiler`: Boolean indicating if this VTherm controls the boiler
-- `device_actives`: List of currently active underlying devices (switches, valves, etc.)
+- `device_actives` / `is_device_active`: Observed activity of underlying devices
+- `devices_calling_for_boiler` / `is_calling_for_boiler`: Separate eligibility view used for climate thermostats
 - `power_manager.mean_cycle_power`: Average power consumption in the current cycle
 - `activable_underlying_entities`: List of controllable entities (for power calculation)
 
 **Interaction with Boiler Manager:**
-- Provides device activity status for active count monitoring
-- Provides power consumption metrics for power threshold monitoring
+- Provides boiler-eligible underlying IDs for climate thermostat counts; other types retain observed-device counting
+- Provides full mean cycle power for an eligible climate thermostat, and zero when it has no eligible underlying
+- Provides power consumption metrics for other thermostat types
 - Can request boiler manager to refresh its custom attributes
 - At the end of `init_underlyings_completed()`, after `reset_last_change_time_from_vtherm()`, refreshes only the active-device counter. The existing `is_ready` early return prevents premature refreshes; nonparticipants and missing API, manager or counter references are skipped. The boiler decision follows through the manager's demand-sensor listener, without directly refreshing power or commanding the boiler.
 
@@ -207,9 +224,9 @@ A sensor entity that tracks the number of VTherm devices actively demanding heat
 
 **Key Responsibilities:**
 - Monitors all VTherm devices configured for central boiler control
-- Listens to participant VTherm state events, recalculating only when `specific_states.nb_device_actives` differs from the previous state (or no previous state exists)
-- Calculates the count of currently active devices
-- Maintains the list of active device entity IDs
+- For `over_climate`, listens for changes to `specific_states.devices_calling_for_boiler`; for other types, retains the `specific_states.nb_device_actives` filter
+- Calculates eligible-device counts for climate thermostats and observed-device counts for other types
+- Maintains the list of contributing underlying device IDs
 - Updates the manager with new calculations
 
 **Sensor Properties:**
@@ -228,8 +245,9 @@ A sensor entity that tracks the total power consumption of all VTherm devices ac
 - `_entities`: List of BaseThermostat instances being monitored
 
 **Key Responsibilities:**
-- Monitors VTherm power consumption from all relevant devices
-- Aggregates power metrics from active devices
+- Monitors VTherm mean cycle power and, for `over_climate`, boiler eligibility changes
+- Adds the full mean cycle power of an `over_climate` thermostat only when `devices_calling_for_boiler` is nonempty; it does not scale power by the number of eligible underlyings
+- Retains mean-cycle-power aggregation for other thermostat types
 - Maintains the list of contributing device entity IDs
 - Updates the manager with new power calculations
 
@@ -276,11 +294,11 @@ Underlyings can report usable states after global startup completion. The readin
 ```
 When a participating BaseThermostat publishes a state:
    ↓
-1. The count listener compares specific_states.nb_device_actives
-   and skips events whose count is unchanged
+1. The count listener compares `specific_states.devices_calling_for_boiler`
+   for `over_climate`, or `specific_states.nb_device_actives` for other types
    ↓
-2. Independently, the power listener compares power_manager.mean_cycle_power
-   and skips events whose mean power is unchanged
+2. Independently, the power listener compares `power_manager.mean_cycle_power`
+   and, for `over_climate`, `specific_states.devices_calling_for_boiler`
    ↓
 3. Each qualifying listener recalculates its value and active_device_ids,
    writes its sensor state and refreshes the boiler's custom attributes
@@ -304,7 +322,7 @@ Repeated readiness notifications, including climate thermostats with valve regul
 
 ### Listener Symmetry and Cleanup
 
-Both demand sensors subscribe to the same population: the entity IDs of VTherms participating in central boiler control, never their underlying IDs. Their filters differ: `specific_states.nb_device_actives` for count and `power_manager.mean_cycle_power` for power.
+Both demand sensors subscribe to the same population: the entity IDs of VTherms participating in central boiler control, never their underlying IDs. The count filter follows eligibility-list changes for `over_climate` and the existing observed-count changes for other types. The power filter also notices eligibility changes when mean cycle power is unchanged.
 
 `init_vtherm_links(entry_id)` invokes `reload_central_boiler_binary_listener()` and `reload_central_boiler_entities_list()`. Each sensor's `listen_vtherms_entities()` cancels its previous listener and rebuilds its participant list before subscribing. Added, removed and reloaded participants are therefore reflected in the current subscription.
 
@@ -318,8 +336,10 @@ calculate_central_boiler_state(event):
     if not is_ready:
         return  # Manager not fully configured
     ↓
-    active = is_nb_active_active_for_boiler_exceeded OR
-             is_total_power_active_for_boiler_exceeded
+    active = decision.decide()
+             # the registered decider's on / off answer, else
+             # is_nb_active_active_for_boiler_exceeded OR
+             # is_total_power_active_for_boiler_exceeded
     ↓
     if state_changed:
         if active:
@@ -388,6 +408,7 @@ This allows flexible boiler control based on different scenarios:
 An optional activation delay can be configured to prevent boiler cycling. The delay:
 - Is applied only on activation
 - Can be cancelled if another deactivation condition occurs
+- Ends with a new decision (`decision.decide()`): a decider that answers off then cancels the activation
 - Is used to smooth out rapid on/off transitions
 
 ### Startup Guard

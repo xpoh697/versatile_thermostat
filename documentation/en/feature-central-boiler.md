@@ -5,6 +5,7 @@
     - [Active power calculation](#active-power-calculation)
   - [Configuration](#configuration)
     - [How to Find the Right Action?](#how-to-find-the-right-action)
+  - [Decision by a plugin](#decision-by-a-plugin)
   - [Events](#events)
   - [Warning](#warning)
 
@@ -25,9 +26,9 @@ The principle implemented is globally the following:
 
 The central boiler is activated as soon as either threshold is reached or exceeded: the active-underlying count threshold **or** the requested-power threshold. This is a logical OR. Setting a threshold to zero disables the corresponding criterion.
 
-> **Note on the active-underlying count threshold:** for a _VTherm_ controlling valves, the count reflects whether each valve is active. The valve settings, especially the opening threshold, therefore determine whether a valve is counted.
+> **Note on the active-underlying count threshold:** for `over_climate` thermostats, including direct-valve regulation, the count is the number of underlying devices in `devices_calling_for_boiler`, not the number in `device_actives`. A setpoint-controlled climate must report a thermal action in an eligible thermostat mode. Direct-valve regulation requires VTherm to be in HEAT or COOL, positive calculated demand, and an active valve paired with a climate that is not off; sleep and recalibration exclude it. Other thermostat types retain their existing active-device count.
 
-> **Warning about the power threshold:** it is calculated from the power requested by the algorithm, independently of the valves' opening state. The requested power can be non-zero even when the configured opening thresholds mean that the valves are not considered active. This threshold is therefore not recommended for _VTherm_ controlling valves.
+> **Note about the power threshold:** for `over_climate`, the boiler contribution is the full `mean_cycle_power` when `devices_calling_for_boiler` is nonempty, and zero otherwise. The displayed `mean_cycle_power` is not changed by this filter. For example, a displayed 300 W contributes 0 W with no calling device and the full 300 W when one or more devices call; it is not divided among the devices. For other TPI-based thermostat types, requested power can remain non-zero even when valve opening thresholds mean that the valves are not considered active.
 
 You therefore have permanent access to the information that allows you to control and adjust the boiler activation.
 
@@ -43,9 +44,9 @@ In this example:
 
 ### Active power calculation
 The active power calculation depends on the _VTherm_ type:
-1. for all _VTherm_ based on [TPI](./algorithms.md#the-tpi-algorithm) the active power is [the power configured for the equipment](base-attributes.md#choix-des-attributs-de-base) x `on_percent` from the TPI algorithm. For all these _VTherm_ the power is therefore variable and evolves according to the heating power requested. Powers have no units, you can put whatever you want, the important thing is that all powers expressed in all _VTherm_ have the same unit.
-2. for `over_climate` _VTherm_ the calculated power is all or nothing. If the equipment is active (`is_device_ative`) then the power is that of the _VTherm_ otherwise it is zero. There is no way in this configuration to modulate the requested power.
-3.
+1. For TPI-based _VTherm_ other than `over_climate`, active power is [the power configured for the equipment](base-attributes.md#choosing-basic-attributes) multiplied by `on_percent` from the TPI algorithm. It varies with the requested heating power. Powers have no units; use the same unit for every _VTherm_.
+2. For `over_climate`, boiler power contribution is all or nothing: it is the full `mean_cycle_power` when at least one underlying device is in `devices_calling_for_boiler`, and zero otherwise. This filter affects only the boiler sensor contribution, not the `mean_cycle_power` displayed by the thermostat.
+
 ## Configuration
 To configure this feature, you need a centralized configuration (see [Configuration](#configuration)) and check the 'Add Central Boiler' box:
 
@@ -99,6 +100,18 @@ In YAML mode:
 The service to configure will then be: `climate.sonoff/climate.set_hvac_mode/hvac_mode:heat` (note the removal of spaces in `hvac_mode:heat`).
 
 Do the same for the off service, and you’re ready to go.
+
+## Decision by a plugin
+
+A plugin built on the [`vtherm_api`](https://github.com/jmcollin78/vtherm_api) package can take the boiler decision in place of the two thresholds. Apart from the central boiler configured as above, with its activation or deactivation action, nothing is configured in _VTherm_ for this: the plugin registers itself, and only one plugin can do so. While it is registered:
+
+1. at each decision, _VTherm_ asks the plugin whether the boiler must heat. The plugin answers on or off, or leaves the decision to the thresholds,
+2. _VTherm_ still calls the activation and deactivation actions, applies the activation delay and the keep-alive, updates `binary_sensor.central_configuration_central_boiler` and sends the [events](#events) below: only who decides changes,
+3. the thresholds decide again as soon as the plugin leaves the decision to them, fails, or is removed. Turning off has no delay, so reloading the plugin can turn the boiler off and on again,
+4. while the central configuration is unloaded (during its reload, for example), the plugin is not asked and the boiler keeps its state. If the central boiler is turned off in the central configuration, the boiler stays in that state, and a configured keep-alive keeps resending its last command, until the central boiler is turned on again or Home Assistant restarts,
+5. in the logs, the `NEW EVENT` line that announces an activation or a deactivation contains `decided by` followed by the module and class name of the plugin's decider, when the plugin's answer was applied.
+
+_VTherm_ adds no rule of its own to the decision of the plugin; for example, it does not check that a radiator requests heating. Keep the thresholds at values that are safe on their own: they take over whenever the plugin does not decide. Plugins are listed in the [plugins catalog](https://www.versatile-thermostat.org/en/plugins/) of the website.
 
 ## Events
 

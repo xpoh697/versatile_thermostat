@@ -28,16 +28,11 @@ from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
 
 from .vtherm_central_api import VersatileThermostatAPI
 from .underlyings import UnderlyingClimate
+from .hvac_action import aggregate_hvac_actions, is_active_hvac_action
 from .vtherm_hvac_mode import VThermHvacMode
 
 _LOGGER = get_vtherm_logger(__name__)
 
-HVAC_ACTION_ON = [  # pylint: disable=invalid-name
-    HVACAction.COOLING,
-    HVACAction.DRYING,
-    HVACAction.FAN,
-    HVACAction.HEATING,
-]
 
 class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
     """Representation of a base class for a Versatile Thermostat over a climate"""
@@ -58,9 +53,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         )
     )
 
-    def __init__(
-        self, hass: HomeAssistant, unique_id: str, name: str, entry_infos: ConfigData
-    ):
+    def __init__(self, hass: HomeAssistant, unique_id: str, name: str, entry_infos: ConfigData):
         """Initialize the thermostat over switch."""
         self._auto_regulation_mode: str | None = None
         self._regulation_algo = None
@@ -127,26 +120,34 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
     @overrides
     def calculate_hvac_action(self, under_list: list = None) -> HVACAction | None:
         """Calculate an hvac action based on the hvac_action of the list in argument"""
-        # if one not IDLE or OFF -> return it
-        # else if one IDLE -> IDLE
-        # else OFF
         if under_list is None:
             under_list = self._underlyings
 
-        one_idle = False
-        for under in under_list:
-            if (action := under.hvac_action) not in [
-                HVACAction.IDLE,
-                HVACAction.OFF,
-            ]:
-                self._attr_hvac_action = action
-                return
-            if under.hvac_action == HVACAction.IDLE:
-                one_idle = True
-        if one_idle:
-            self._attr_hvac_action = HVACAction.IDLE
-        else:
-            self._attr_hvac_action = HVACAction.OFF
+        action = aggregate_hvac_actions([under.hvac_action for under in under_list])
+        self._attr_hvac_action = action
+        return action
+
+    @property
+    def devices_calling_for_boiler(self) -> list[str]:
+        """Return active thermal underlyings eligible to call the central boiler."""
+        if self.vtherm_hvac_mode not in (
+            VThermHvacMode_HEAT,
+            VThermHvacMode_COOL,
+            VThermHvacMode_AUTO,
+        ):
+            return []
+
+        thermal_actions = (HVACAction.HEATING, HVACAction.COOLING)
+        return [
+            under.entity_id
+            for under in self._underlyings
+            if under.hvac_action in thermal_actions
+        ]
+
+    @property
+    def is_calling_for_boiler(self) -> bool:
+        """Return whether any underlying is eligible to call the central boiler."""
+        return bool(self.devices_calling_for_boiler)
 
     @property
     def _setpoint_modifiers(self) -> list:
@@ -326,6 +327,14 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     "%s - VTherm is stopped but keeps regulating. The target %.2f is not sent to %s",
                     self,
                     target_temp,
+                    under.entity_id,
+                )
+                continue
+
+            if self.power_manager.is_overpowering_detected and under.hvac_mode == VThermHvacMode_OFF:
+                _LOGGER.debug(
+                    "%s - Underlying %s is off while overpowering is active; skipping set_temperature",
+                    self,
                     under.entity_id,
                 )
                 continue
@@ -539,6 +548,9 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
             "start_hvac_action_date": self._underlying_climate_start_hvac_action_date,
             "last_mean_power_cycle": self._underlying_climate_mean_power_cycle,
             "underlying_entities": [underlying.entity_id for underlying in self._underlyings],
+            "underlying_temperature_tracking": {
+                "underlyings": {under.entity_id: {"last_sent_temperature": under.last_sent_temperature} for under in self._underlyings},
+            },
             "is_regulated": self.is_regulated,
             "auto_regulation_use_device_temp": self.auto_regulation_use_device_temp,
         }
@@ -676,7 +688,9 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         # Interpretation of hvac action
         if new_hvac_action:
             old_hvac_action = old_state.attributes.get("hvac_action") if old_state and old_state.attributes else None
-            if old_hvac_action not in HVAC_ACTION_ON and new_hvac_action in HVAC_ACTION_ON:
+            old_action_active = is_active_hvac_action(old_hvac_action)
+            new_action_active = is_active_hvac_action(new_hvac_action)
+            if not old_action_active and new_action_active:
                 self._underlying_climate_start_hvac_action_date = self.now  # self.get_last_updated_date_or_now(new_state) the event has the system date
                 self._underlying_climate_mean_power_cycle = self.power_manager.mean_cycle_power
                 _LOGGER.info(
@@ -686,7 +700,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                 )
                 changes = True
 
-            if old_hvac_action in HVAC_ACTION_ON and new_hvac_action not in HVAC_ACTION_ON:
+            if old_action_active and not new_action_active:
                 self.incremente_energy()
                 changes = True
 
@@ -710,14 +724,18 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         if self.has_sync_entities and (last_sync is None or (self.now - last_sync).total_seconds() >= SYNC_DEVICE_TEMP_REFRESH_SEC):
             await self.synchronize_device_temperature()
 
-        # Check if an external auto-start/stop manager requests a state change
-        if self.auto_start_stop_manager is not None:
+        # Check if an external auto-start/stop manager requests a state change.
+        # Suspended while overpowering is active so auto_start_stop never evaluates power_temp.
+        if self.auto_start_stop_manager is not None and not self.power_manager.is_overpowering_detected:
             old_stop = self.auto_start_stop_manager.is_auto_stop_detected
+            update_counter_before = self._update_states_counter
             new_stop = await self.auto_start_stop_manager.refresh_state()
             if old_stop != new_stop:
                 _LOGGER.info("%s - Auto stop state changed from %s to %s", self, old_stop, new_stop)
-                self.requested_state.force_changed()
-                await self.update_states(force=True, _command_cause=_command_cause)
+                # Avoid a redundant second update_states when refresh_state() already triggered one.
+                if self._update_states_counter == update_counter_before and not any(self._updating_states_tasks.values()):
+                    self.requested_state.force_changed()
+                    await self.update_states(force=True, _command_cause=_command_cause)
                 return True
 
         # Continue the normal async_control_heating

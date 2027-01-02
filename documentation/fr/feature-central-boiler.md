@@ -6,6 +6,7 @@
   - [Configuration](#configuration)
     - [Utiliser un template pour la valeur](#utiliser-un-template-pour-la-valeur)
     - [Comment trouver la bonne action ?](#comment-trouver-la-bonne-action-)
+  - [Décision par un plugin](#décision-par-un-plugin)
   - [Les évènements](#les-évènements)
   - [Avertissement](#avertissement)
 
@@ -26,9 +27,9 @@ Le principe mis en place est globalement le suivant :
 
 La chaudière centrale est activée dès que l'un des deux seuils est atteint ou dépassé : le seuil du nombre de sous-jacents actifs **ou** le seuil de puissance demandée. Il s'agit d'un « ou » logique. Mettre un seuil à zéro désactive le critère correspondant.
 
-> **Remarque sur le seuil du nombre de sous-jacents actifs :** pour un _VTherm_ pilotant des vannes, le comptage tient compte de leur état actif. Les réglages des vannes, notamment le seuil d'ouverture, déterminent donc si elles sont comptabilisées.
+> **Remarque sur le seuil du nombre de sous-jacents actifs :** pour les thermostats `over_climate`, y compris avec régulation directe des vannes, le comptage porte sur les équipements de `devices_calling_for_boiler`, et non sur ceux de `device_actives`. Un climat régulé par consigne doit signaler une action thermique dans un mode de thermostat éligible. La régulation directe des vannes exige que le VTherm soit en mode HEAT ou COOL, une demande calculée positive et une vanne active associée à un climat qui n'est pas à l'arrêt ; le sommeil et le recalibrage l'excluent. Les autres types de thermostats conservent leur comptage actuel des équipements actifs.
 
-> **Attention au seuil de puissance :** il est calculé à partir de la puissance demandée par l'algorithme, indépendamment de l'état d'ouverture des vannes. La puissance demandée peut être non nulle alors que les seuils d'ouverture configurés empêchent les vannes d'être considérées comme actives. Ce seuil est donc déconseillé pour les _VTherm_ pilotant des vannes.
+> **Remarque sur le seuil de puissance :** pour `over_climate`, la contribution à la chaudière est la totalité de `mean_cycle_power` si `devices_calling_for_boiler` n'est pas vide, et zéro sinon. Ce filtre ne modifie pas la valeur de `mean_cycle_power` affichée. Par exemple, une puissance affichée de 300 W contribue 0 W sans équipement demandeur, et 300 W dès qu'un ou plusieurs équipements demandent la chaudière ; elle n'est pas répartie entre eux. Pour les autres types de thermostats basés sur TPI, la puissance demandée peut rester non nulle alors que les seuils d'ouverture empêchent les vannes d'être considérées comme actives.
 
 Vous avez donc en permanence, les informations qui permettent de piloter et régler le déclenchement de la chaudière.
 
@@ -44,8 +45,8 @@ Dans cet exemple :
 
 ### Calcul de la puissance activée
 Le calcul de la puissance activée est dépendant du type de _VTherm_ :
-1. pour tous les _VTherm_ basés sur le [TPI](./algorithms.md#lalgorithme-tpi) la puissance active est [la puissance configurée pour l'équipement](base-attributes.md#choix-des-attributs-de-base) x `on_percent` issue de l'algo TPI. Pour tous ces _VTherm_ la puissance est donc variable et évolue en fonction de la puissance de chauffage demandé. Les puissances n'ont pas d'unités, vous pouvez mettre ce que vous voulez, l'important c'est que toutes les puissances exprimées dans tous les _VTherm_ aient la même unité.
-2. pour les _VTherm_ `over_climate` la puissance calculée est du tout ou rien. Si l'équipement est actif (`is_device_ative`) alors la puissance est celle de du _VTherm_ sinon elle est nulle. Il n'y a pas moyen dans cette configuration de moduler la puissance demandée.
+1. Pour les _VTherm_ basés sur le [TPI](./algorithms.md#lalgorithme-tpi), à l'exception de `over_climate`, la puissance active est [la puissance configurée pour l'équipement](base-attributes.md#choix-des-attributs-de-base) multipliée par `on_percent` de l'algorithme TPI. Elle varie donc selon la puissance de chauffage demandée. Les puissances n'ont pas d'unité : utilisez la même unité dans tous les _VTherm_.
+2. Pour `over_climate`, la contribution à la chaudière est tout ou rien : elle correspond à la totalité de `mean_cycle_power` lorsqu'au moins un équipement sous-jacent figure dans `devices_calling_for_boiler`, et vaut zéro sinon. Ce filtre concerne uniquement la contribution au capteur de chaudière, pas la valeur de `mean_cycle_power` affichée par le thermostat.
 
 ## Configuration
 Pour configurer cette fonction, vous devez avoir une configuration centralisée (cf. [Configuration](#configuration)) et cocher la case 'Ajouter une chaudière centrale' :
@@ -103,6 +104,18 @@ En mode yaml :
 Le service à configurer est alors le suivant: `climate.empty_thermostast/climate.set_hvac_mode/hvac_mode:heat` (notez la suppression du blanc dans `hvac_mode:heat`)
 
 Faite alors de même pour le service d'extinction et vous êtes parés.
+
+## Décision par un plugin
+
+Un plugin construit sur le paquet [`vtherm_api`](https://github.com/jmcollin78/vtherm_api) peut décider de l'allumage de la chaudière à la place des deux seuils. Hormis la chaudière centrale configurée comme ci-dessus, avec son action d'activation ou de désactivation, rien n'est à configurer dans _VTherm_ pour cela : le plugin s'enregistre lui-même, et un seul plugin peut le faire. Tant qu'il est enregistré :
+
+1. à chaque décision, _VTherm_ demande au plugin si la chaudière doit chauffer. Le plugin répond marche ou arrêt, ou laisse la décision aux seuils,
+2. _VTherm_ appelle toujours les actions d'activation et de désactivation, applique le délai d'activation et le maintien actif (keep-alive), met à jour `binary_sensor.central_configuration_central_boiler` et envoie les [évènements](#les-évènements) décrits plus bas : seul celui qui décide change,
+3. les seuils décident de nouveau dès que le plugin leur laisse la décision, échoue ou est retiré. L'arrêt n'a pas de délai : recharger le plugin peut donc arrêter puis relancer la chaudière,
+4. tant que la configuration centrale est déchargée (pendant son rechargement, par exemple), le plugin n'est pas interrogé et la chaudière garde son état. Si la chaudière centrale est désactivée dans la configuration centrale, la chaudière reste dans cet état, et un maintien actif configuré continue de renvoyer sa dernière commande, jusqu'à ce que la chaudière centrale soit réactivée ou que Home Assistant redémarre,
+5. dans les logs, la ligne `NEW EVENT` qui annonce une activation ou une désactivation contient `decided by` suivi du nom du module et de la classe du décideur du plugin, quand c'est la réponse du plugin qui a été appliquée.
+
+_VTherm_ n'ajoute aucune règle à la décision du plugin ; par exemple, il ne vérifie pas qu'un radiateur demande de la chauffe. Réglez les seuils sur des valeurs sûres par elles-mêmes : ils reprennent la main dès que le plugin ne décide pas. Les plugins sont listés dans le [catalogue des plugins](https://www.versatile-thermostat.org/fr/plugins/) du site.
 
 ## Les évènements
 

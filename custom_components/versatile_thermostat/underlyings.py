@@ -64,8 +64,15 @@ from .underlying_state_manager import UnderlyingStateManager
 from .underlying_command import async_call_underlying_service, async_report_climate_command, async_report_service_outcome, async_send_climate_command, command_context
 from .operation_context import restore_operation_context
 from .inhibition_manager import CommandGate, InhibitionManager
+from .hvac_action import is_active_hvac_action, normalize_hvac_action
 
 resend_delay_sec = 2
+# Maximum number of mode repairs between two hvac_mode commands sent by VTherm, so a device that
+# keeps refusing the mode is not hammered forever.
+MAX_MODE_REPAIR_ATTEMPTS = 3
+# The repair counter restarts when the last mode repair is older than this. A device that falls back to off
+# within seconds of each repair stays under the cap, a device that is off once in a while is repaired again.
+MODE_REPAIR_STABLE_SEC = 300
 
 _LOGGER = get_vtherm_logger(__name__)
 
@@ -195,10 +202,13 @@ class UnderlyingEntity:
                 return
             else:
                 _LOGGER.debug("%s - Underlying state still not yet initialized", self)
-        # Otherwise, the manager holds the latest state
-        # Update the hvac_action of the parent which could have changed
-        # Also refresh when the availability of the changed entity differs, to expose it in the VTherm state
-        if self._thermostat.hvac_action != self._thermostat.calculate_hvac_action() or self._is_unavailable(old_state) != self._is_unavailable(new_state):
+        specific_states = (self._thermostat.extra_state_attributes or {}).get("specific_states", {})
+        if (
+            self._thermostat.hvac_action != self._thermostat.calculate_hvac_action()
+            or self._is_unavailable(old_state) != self._is_unavailable(new_state)
+            or specific_states.get("device_actives") != self._thermostat.device_actives
+            or specific_states.get("devices_calling_for_boiler") != self._thermostat.devices_calling_for_boiler
+        ):
             self._thermostat.update_custom_attributes()
             self._thermostat.async_write_ha_state()
 
@@ -727,6 +737,13 @@ class UnderlyingClimate(UnderlyingEntity):
         self._last_off_sent_datetime: Optional[datetime] = None
         self._cancel_set_fan_mode_later: Optional[Callable[[], None]] = None
         self._cancel_set_temperature_later: Optional[Callable[[], None]] = None
+        # True when the heat/cool stored in _hvac_mode is not yet on the wire: it travels with the next set_temperature
+        self._mode_not_sent: bool = False
+        # Operation that decided the pending mode, reported when the mode really leaves with the set_temperature
+        self._mode_operation = None
+        self._mode_repair_attempts: int = 0
+        self._mode_repair_warned: bool = False
+        self._last_mode_repair_at: datetime | None = None
         self._min_sync_entity: float = None
         self._max_sync_entity: float = None
         self._step_sync_entity: float = None
@@ -749,8 +766,20 @@ class UnderlyingClimate(UnderlyingEntity):
             await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.ALREADY_IN_PLACE, operation)
             return False
 
-        # When turning on a climate, check that power is available
-        if hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL) and not await self.check_overpowering():
+        is_sleep_mode_command = (
+            self._thermostat.is_sleeping
+            and self._thermostat.have_valve_regulation
+            and self._thermostat.requested_hvac_mode == VThermHvacMode_SLEEP
+            and hvac_mode
+            == self._thermostat.get_underlying_hvac_mode(VThermHvacMode_SLEEP)
+        )
+
+        # Entering sleep keeps a directly regulated climate open, even when the power budget is exceeded.
+        if (
+            hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL)
+            and not is_sleep_mode_command
+            and not await self.check_overpowering()
+        ):
             await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.SHED, operation)
             return False
 
@@ -767,7 +796,6 @@ class UnderlyingClimate(UnderlyingEntity):
 
         await super().set_hvac_mode(hvac_mode)
 
-        data = {ATTR_ENTITY_ID: self._entity_id, "hvac_mode": to_legacy_ha_hvac_mode(hvac_mode)}
         # Set before sending: a device may report its own setpoint before the call returns
         self._last_off_sent_datetime = self._thermostat.now if hvac_mode == VThermHvacMode_OFF else None
 
@@ -778,24 +806,76 @@ class UnderlyingClimate(UnderlyingEntity):
         else:
             _LOGGER.debug("%s - before-hvac-mode hook not called: %s.%s is blocked", self, CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE)
 
-        await async_send_climate_command(self, SERVICE_SET_HVAC_MODE, data, operation)
+        if hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL) and command_cause != COMMAND_CAUSE_RECALIBRATION:
+            if not self.is_command_blocked(CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE):
+                # Do not send a mode command here: the forced regulation that follows sends a set_temperature
+                # in the same cycle, and two concurrent calls let some devices rebuild the second one from a
+                # stale "off" state. The mode travels with that set_temperature instead.
+                self._mode_not_sent = True
+                self._mode_operation = operation
+                self._mode_repair_attempts = 0
+                self._mode_repair_warned = False
 
-        # if restart the climate, then resend the target temperature 2 sec later for lazy SonoffTRVZB
-        if hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL):
+            # After a restart, check 2 sec later that the device really is in the expected mode (lazy SonoffTRVZB)
+            async def repair_later(_):
+                self._cancel_set_temperature_later = None
+                with restore_operation_context(self._thermostat, operation):
+                    await self._thermostat.repair_incorrect_state_manager.run_deferred_repair(lambda: self._repair(command_cause))
 
-            async def callback_resend_temp(_):
-                temperature = self.last_sent_temperature
-                if temperature is None:
-                    temperature = getattr(self._thermostat, "regulated_target_temperature", None)
-                if temperature is None:
-                    temperature = self._thermostat.target_temperature
-                if temperature is not None:
-                    with restore_operation_context(self._thermostat, operation):
-                        await self.set_temperature(temperature, None, None, command_cause=command_cause)
-
-            self._cancel_set_temperature_later = async_call_later(self._hass, resend_delay_sec, callback_resend_temp)
+            self._cancel_set_temperature_later = async_call_later(self._hass, resend_delay_sec, repair_later)
+        else:
+            # A recalibration only writes the valves after this command: no set_temperature follows to carry
+            # the mode, so it is sent at once and awaited before the valves move
+            self._mode_not_sent = False
+            self._mode_operation = None
+            data = {ATTR_ENTITY_ID: self._entity_id, "hvac_mode": to_legacy_ha_hvac_mode(hvac_mode)}
+            await async_send_climate_command(self, SERVICE_SET_HVAC_MODE, data, operation, blocking=command_cause == COMMAND_CAUSE_RECALIBRATION)
 
         return True
+
+    async def _repair(self, command_cause: str | None = None):
+        """Re-establish the expected mode and the setpoint once the device had time to settle.
+        When the device is not in the expected mode, the mode and the temperature are sent one after the other
+        and awaited, so that the device cannot rebuild the second command from a stale state."""
+        expected_mode = self._thermostat.get_underlying_hvac_mode(self._thermostat.vtherm_hvac_mode)
+        if expected_mode not in (VThermHvacMode_HEAT, VThermHvacMode_COOL):
+            return
+
+        state = self._state_manager.get_state(self._entity_id)
+        if self._is_unavailable(state):
+            return
+
+        temperature = self.last_sent_temperature
+        if temperature is None:
+            temperature = getattr(self._thermostat, "regulated_target_temperature", None)
+        if temperature is None:
+            temperature = self._thermostat.target_temperature
+        if temperature is None:
+            return
+
+        # A mode still pending can only leave with a set_temperature: read it before it is cleared
+        mode_was_pending = self._mode_not_sent
+        # The mode is delivered by this repair, so the temperature call must stay plain
+        self._mode_not_sent = False
+        self._mode_operation = None
+        mode_sent = state.state != to_ha_hvac_mode(expected_mode)
+        target_temp = self.clamp_sent_value(temperature)
+        if not mode_sent and not mode_was_pending and self.is_setpoint_reported(target_temp):
+            _LOGGER.debug("%s - the underlying is in %s and already reports the setpoint %s. Nothing to repair", self, expected_mode, target_temp)
+            await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, target_temp, UnderlyingCommandOutcome.ALREADY_IN_PLACE, command_context(self, command_cause))
+            return
+        if mode_sent:
+            self._mode_repair_attempts += 1
+            self._last_mode_repair_at = self._thermostat.now
+            _LOGGER.warning("%s - the underlying is %s instead of %s. Repair attempt %d", self, state.state, expected_mode, self._mode_repair_attempts)
+            await self.hass_services_async_call(
+                CLIMATE_DOMAIN,
+                SERVICE_SET_HVAC_MODE,
+                {ATTR_ENTITY_ID: self._entity_id, "hvac_mode": to_legacy_ha_hvac_mode(expected_mode)},
+                blocking=True,
+            )
+        # Blocking after a mode command so that the device cannot rebuild the setpoint from a stale state
+        await self.set_temperature(temperature, None, None, command_cause=command_cause, blocking=mode_sent)
 
     @overrides
     async def async_inhibition_stop(self):
@@ -816,6 +896,8 @@ class UnderlyingClimate(UnderlyingEntity):
 
     def _cancel_delayed_commands(self):
         """Cancel the delayed set_fan_mode and set_temperature"""
+        self._mode_not_sent = False
+        self._mode_operation = None
         if self._cancel_set_fan_mode_later:
             self._cancel_set_fan_mode_later()
             self._cancel_set_fan_mode_later = None
@@ -850,17 +932,11 @@ class UnderlyingClimate(UnderlyingEntity):
         if state is None:
             return None
 
-        # Issue 1890 - unavailable/unknown entities should not be counted as active
-        if state.state in [STATE_UNAVAILABLE, STATE_UNKNOWN]:
-            return None
+        hvac_mode = self.hvac_mode
+        if hvac_mode is None or str(hvac_mode) in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return False
 
-        # Issue 1779 - if no hvac_action is available use a fake hvac_action based on temperature
-        hvac_action = state.attributes.get(ATTR_HVAC_ACTION, None)
-        if not hvac_action:
-            hvac_action = self.hvac_action
-
-        # The device is active if hvac_mode is not OFF/IDLE and hvac_action is not OFF/IDLE. hvac_action could be None because it is not always implemented by all climate entities
-        return state.state != HVACMode.OFF and (hvac_action not in [HVACAction.IDLE, HVACAction.OFF])
+        return is_active_hvac_action(self.hvac_action)
 
     async def check_initial_state(self):
         """Prevent the underlying to be on but thermostat is off"""
@@ -959,6 +1035,41 @@ class UnderlyingClimate(UnderlyingEntity):
 
         await self._thermostat.underlying_changed(self, new_hvac_mode, new_hvac_action, new_target_temp, new_fan_mode, new_state, old_state)
 
+        # Schedule a mode repair when the underlying reports off while heat or cool is expected.
+        # This repairs a state the device chose, so it follows the repair_incorrect_state option.
+        # The number of repairs is bounded between two hvac_mode commands sent by VTherm, unless the
+        # last repair is older than MODE_REPAIR_STABLE_SEC.
+        # Done after the thermostat: when it adopts the reported mode, the expected mode becomes off and no repair is scheduled
+        expected_mode = self._thermostat.get_underlying_hvac_mode(self._thermostat.vtherm_hvac_mode)
+        if expected_mode not in (VThermHvacMode_HEAT, VThermHvacMode_COOL):
+            return
+
+        # Seeing the expected mode does not rearm the cap: a device that accepts the mode and falls back to off
+        # a moment later would be repaired forever
+        if new_state.state != STATE_OFF or self._cancel_set_temperature_later or not self._thermostat.repair_incorrect_state_manager.is_configured:
+            return
+
+        # The thermostat adopted the reported off: the current state follows once update_states has run
+        if self._thermostat.requested_hvac_mode == VThermHvacMode_OFF:
+            return
+
+        # A device that stayed in order since the last repair gets a fresh series
+        if self._last_mode_repair_at is not None and self._thermostat.now - self._last_mode_repair_at > timedelta(seconds=MODE_REPAIR_STABLE_SEC):
+            self._mode_repair_attempts = 0
+            self._mode_repair_warned = False
+
+        if self._mode_repair_attempts >= MAX_MODE_REPAIR_ATTEMPTS:
+            if not self._mode_repair_warned:
+                self._mode_repair_warned = True
+                _LOGGER.warning("%s - the underlying keeps reporting off instead of %s after %d repairs. Giving up", self, expected_mode, MAX_MODE_REPAIR_ATTEMPTS)
+            return
+
+        async def repair_later(_):
+            self._cancel_set_temperature_later = None
+            await self._thermostat.repair_incorrect_state_manager.run_deferred_repair(self._repair)
+
+        self._cancel_set_temperature_later = async_call_later(self._hass, resend_delay_sec, repair_later)
+
     async def set_fan_mode(self, fan_mode):
         """Set new target fan mode."""
         if not self.is_initialized:
@@ -1048,8 +1159,8 @@ class UnderlyingClimate(UnderlyingEntity):
             data,
         )
 
-    async def set_temperature(self, temperature, max_temp, min_temp, command_cause: str | None = None):
-        """Set the target temperature"""
+    async def set_temperature(self, temperature, max_temp, min_temp, command_cause: str | None = None, blocking: bool = False):
+        """Set the target temperature. A pending hvac_mode is sent in the same service call."""
         operation = command_context(self, command_cause)
         if not self.is_initialized:
             await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, temperature, UnderlyingCommandOutcome.BLOCKED, operation)
@@ -1064,7 +1175,8 @@ class UnderlyingClimate(UnderlyingEntity):
 
         # Issue 508 we have to take care of service set_temperature or set_range
         target_temp = self.clamp_sent_value(temperature)
-        if operation is not None and operation.demand_id is not None and not operation.is_deferred and self.underlying_target_temperature == target_temp:
+        # A pending mode can only leave with a set_temperature: it must not be skipped with an echoed setpoint
+        if operation is not None and operation.demand_id is not None and not operation.is_deferred and not self._mode_not_sent and self.underlying_target_temperature == target_temp:
             self._last_sent_temperature = target_temp
             await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, target_temp, UnderlyingCommandOutcome.ALREADY_IN_PLACE, operation)
             return False
@@ -1097,8 +1209,18 @@ class UnderlyingClimate(UnderlyingEntity):
             await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, target_temp, UnderlyingCommandOutcome.BLOCKED, operation)
             return False
 
+        # Deliver the pending mode in the same call. Without a temperature key the call cannot carry it
+        # (no supported temperature feature), so the pending mode stays for the repair.
+        if self._mode_not_sent and ATTR_TEMPERATURE in data:
+            data["hvac_mode"] = to_legacy_ha_hvac_mode(self._hvac_mode)
+            self._mode_not_sent = False
+            # The mode is reported under the operation that decided it when the setpoint itself has none
+            if operation is None:
+                operation = self._mode_operation
+            self._mode_operation = None
+
         self._last_sent_temperature = target_temp
-        await async_send_climate_command(self, SERVICE_SET_TEMPERATURE, data, operation)
+        await async_send_climate_command(self, SERVICE_SET_TEMPERATURE, data, operation, blocking=blocking)
 
         _LOGGER.debug("%s - Last_sent_temperature is now: %s", self, self._last_sent_temperature)
 
@@ -1108,6 +1230,11 @@ class UnderlyingClimate(UnderlyingEntity):
     def last_sent_temperature(self) -> float | None:
         """Get the last send temperature. None if no temperature have been sent yet"""
         return self._last_sent_temperature
+
+    @property
+    def is_mode_pending(self) -> bool:
+        """True when a heat/cool decided by VTherm is not sent yet and waits for the next set_temperature"""
+        return self._mode_not_sent
 
     def mark_temperature_as_sent(self, temperature: float):
         self._last_sent_temperature = temperature
@@ -1128,6 +1255,12 @@ class UnderlyingClimate(UnderlyingEntity):
         if not self.is_initialized:
             return None
 
+        hvac_mode = self.hvac_mode
+        if hvac_mode is None or str(hvac_mode) in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return None
+        if hvac_mode == VThermHvacMode_OFF:
+            return HVACAction.OFF
+
         hvac_action = self.underlying_hvac_action
         if hvac_action is None:
             # simulate hvac action if not provided by underlying climate
@@ -1143,7 +1276,9 @@ class UnderlyingClimate(UnderlyingEntity):
                 # This prevents mixing device-internal and room sensor temperatures
                 target = self._thermostat.target_temperature
                 current = self._thermostat.current_temperature
-            hvac_mode = self.hvac_mode
+
+            if not isinstance(target, (int, float)) or not math.isfinite(target) or not isinstance(current, (int, float)) or not math.isfinite(current):
+                return None
 
             _LOGGER.debug(
                 "%s - hvac_action simulation target=%s, current=%s, hvac_mode=%s",
@@ -1152,16 +1287,16 @@ class UnderlyingClimate(UnderlyingEntity):
                 current,
                 hvac_mode,
             )
-            hvac_action = HVACAction.IDLE
-            if target is not None and current is not None:
-                dtemp = target - current
+            dtemp = target - current
 
-                if hvac_mode == VThermHvacMode_COOL and dtemp < 0:
-                    hvac_action = HVACAction.COOLING
-                elif hvac_mode in [VThermHvacMode_HEAT, VThermHvacMode_HEAT_COOL] and dtemp > 0:
-                    hvac_action = HVACAction.HEATING
+            if hvac_mode == VThermHvacMode_COOL:
+                hvac_action = HVACAction.COOLING if dtemp < 0 else HVACAction.IDLE
+            elif hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_HEAT_COOL):
+                hvac_action = HVACAction.HEATING if dtemp > 0 else HVACAction.IDLE
+            else:
+                return None
 
-        return hvac_action
+        return normalize_hvac_action(hvac_action)
 
     @property
     def hvac_mode(self) -> VThermHvacMode | None:
@@ -1267,6 +1402,17 @@ class UnderlyingClimate(UnderlyingEntity):
         if value is not None:
             return value
         return self.get_underlying_attribute(ATTR_TEMPERATURE)
+
+    def is_setpoint_reported(self, value: float) -> bool:
+        """True when the underlying reports `value` as its setpoint, on every value `set_temperature` sends:
+        both bounds for a range device, the target temperature for the others. A missing value counts as different."""
+        features = self.supported_features
+        reported = []
+        if features & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE:
+            reported += [self.get_underlying_attribute(ATTR_TARGET_TEMP_LOW), self.get_underlying_attribute(ATTR_TARGET_TEMP_HIGH)]
+        if features & ClimateEntityFeature.TARGET_TEMPERATURE or not features & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE:
+            reported.append(self.underlying_target_temperature)
+        return all(isinstance(item, (int, float)) and round(item, 6) == round(value, 6) for item in reported)
 
     @property
     def underlying_current_temperature(self) -> float | None:
@@ -1448,21 +1594,21 @@ class UnderlyingValve(UnderlyingEntity):
             self._max_open = 100
 
     @overrides
-    async def check_initial_state(self):
-        """Handle initial valve state change to get the min and max open percent"""
-        # Initialize percent_open to current state
-
+    async def check_initial_state(self) -> None:
+        """Reconcile the reported opening with the first known demand."""
         self.init_valve_state_min_max_open()
-
-        raw_percent = self._thermostat.valve_open_percent
-        if self._has_valve_control and isinstance(raw_percent, (int, float)):
+        raw_percent = self._thermostat.valve_demand_percent
+        if raw_percent is not None and (self._has_valve_control or self._percent_open is None):
             self._raw_percent_open = raw_percent
             self._percent_open = self._get_controlled_percent(raw_percent)
 
-        should_device_be_active = self.should_device_be_active
         is_device_active = self.is_device_active
+        if raw_percent is None or (is_device_active and self.should_device_be_active):
+            # Compare the first scheduled command with the measured opening, already on the device scale.
+            self._percent_open = self._last_sent_opening_value
+            return
 
-        if should_device_be_active and not is_device_active:
+        if self.should_device_be_active:
             _LOGGER.info(
                 "%s - The valve should be active (percent_open=%.0f), but the underlying valve is closed (current_valve_opening=%.0f). Opening valve %s",
                 self,
@@ -1471,7 +1617,7 @@ class UnderlyingValve(UnderlyingEntity):
                 self._entity_id,
             )
             await self.send_percent_open(cause=ValveCommandCause.STARTUP)
-        elif not should_device_be_active and is_device_active:
+        elif is_device_active:
             _LOGGER.info(
                 "%s - The valve should not be active (percent_open=%.0f), but the underlying valve is open (current_valve_opening=%.0f). Closing valve %s",
                 self,
@@ -2080,6 +2226,11 @@ class UnderlyingValveRegulation(UnderlyingValve):
     def climate_entity_id(self) -> str:
         """The entity id of the climate driven by this valve regulation"""
         return self._climate_underlying.entity_id
+
+    @property
+    def climate_hvac_mode(self) -> VThermHvacMode | None:
+        """Return the HVAC mode of the climate paired with this valve."""
+        return self._climate_underlying.hvac_mode
 
     @property
     def opening_degree_entity_id(self) -> str:
